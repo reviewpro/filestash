@@ -9,6 +9,23 @@ import (
 	. "github.com/mickael-kerjean/filestash/server/common"
 )
 
+// setAdminPassword stores the admin password hash in the form tree without Set, so the test
+// writes nothing to the config file on disk.
+func setAdminPassword(t *testing.T, hash string) {
+t.Helper()
+for i := range Config.Form {
+if Config.Form[i].Title != "auth" {
+continue
+}
+for j := range Config.Form[i].Elmnts {
+if Config.Form[i].Elmnts[j].Name == "admin" {
+Config.Form[i].Elmnts[j].Value = hash
+return
+}
+}
+}
+t.Fatal("config key auth.admin not found")
+}
 func callAdminOnly(t *testing.T, req *http.Request) (called bool, status int) {
 	t.Helper()
 	rec := httptest.NewRecorder()
@@ -35,7 +52,7 @@ func TestAdminOnlyRefusesAnonymousRequestWhenAdminPasswordIsEmpty(t *testing.T) 
 
 func TestAdminOnlyRefusesRequestWithoutAdminCookie(t *testing.T) {
 	Config = NewConfiguration()
-	Config.Form[len(Config.Form)-1].Elmnts[0].Value = "$2a$10$adminhash"
+	setAdminPassword(t, "$2a$10$adminhash")
 	called, status := callAdminOnly(t, httptest.NewRequest(http.MethodGet, "/admin/api/config", nil))
 	if called || status != http.StatusForbidden {
 		t.Fatalf("called=%v status=%d, want refused with %d", called, status, http.StatusForbidden)
@@ -44,7 +61,7 @@ func TestAdminOnlyRefusesRequestWithoutAdminCookie(t *testing.T) {
 
 func TestAdminOnlyAcceptsValidAdminCookie(t *testing.T) {
 	Config = NewConfiguration()
-	Config.Form[len(Config.Form)-1].Elmnts[0].Value = "$2a$10$adminhash"
+	setAdminPassword(t, "$2a$10$adminhash")
 	InitSecretDerivate("0123456789abcdef")
 	body, err := json.Marshal(NewAdminToken())
 	if err != nil {

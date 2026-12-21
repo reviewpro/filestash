@@ -30,12 +30,13 @@ func LoggedInOnly(fn HandlerFunc) HandlerFunc {
 //
 // It fails closed: when no admin password is configured (auth.admin is empty) it refuses
 // every request instead of opening the admin API, so a missing or misread password can never
-// grant admin access. A new installation therefore sets the admin password through the
-// ADMIN_PASSWORD environment variable, which Configuration.Initialise stores at start-up.
+// grant admin access. A new installation therefore puts the bcrypt hash of the admin
+// password in the ADMIN_PASSWORD environment variable, which Configuration.Initialise stores
+// as auth.admin at start-up (AdminSessionAuthenticate compares the password with that hash).
 func AdminOnly(fn HandlerFunc) HandlerFunc {
 	return HandlerFunc(func(ctx *App, res http.ResponseWriter, req *http.Request) {
 		if admin := Config.Get("auth.admin").String(); admin == "" {
-			Log.Warning("[admin] request refused: no admin password is configured, set ADMIN_PASSWORD")
+			Log.Warning("[admin] request refused: no admin password is configured, set ADMIN_PASSWORD to its bcrypt hash")
 			SendErrorResult(res, ErrPermissionDenied)
 			return
 		}

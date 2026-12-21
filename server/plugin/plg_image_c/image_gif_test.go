@@ -53,14 +53,54 @@ func TestGifThumbnailOfRegularImage(t *testing.T) {
 // raster of the first frame, which is only frame width x height bytes, so a 1x1 frame on a
 // large screen read far past the buffer and crashed the whole process.
 func TestGifThumbnailOfFrameSmallerThanScreenDoesNotCrash(t *testing.T) {
-	out := thumbnail(t, encodeGif(t, 1, 1, 4000, 4000))
-	if len(out) != 0 && !isWebp(out) {
-		t.Fatalf("expected a webp thumbnail or no output, got %d bytes", len(out))
+	if out := thumbnail(t, encodeGif(t, 1, 1, 4000, 4000)); !isWebp(out) {
+		t.Fatalf("expected a webp thumbnail, got %d bytes", len(out))
 	}
 }
 
 func TestGifThumbnailOfOversizedScreenIsRefused(t *testing.T) {
 	if out := thumbnail(t, encodeGif(t, 1, 1, 65535, 65535)); len(out) != 0 {
 		t.Fatalf("expected no thumbnail for a 65535x65535 screen, got %d bytes", len(out))
+	}
+}
+
+// Regression test: only the logical screen was capped, after the whole first frame had been
+// decoded, so a small screen with a huge, well-compressed frame made the decoder allocate the
+// frame (up to 2 GB) from a file of a few megabytes.
+func TestGifThumbnailOfOversizedFrameIsRefused(t *testing.T) {
+	if out := thumbnail(t, encodeGif(t, 6000, 6000, 1, 1)); len(out) != 0 {
+		t.Fatalf("expected no thumbnail for a 6000x6000 frame, got %d bytes", len(out))
+	}
+}
+
+// A frame placed at (3,3) on a 4x4 screen lies partly outside it: only the part on the
+// screen is drawn.
+func TestGifThumbnailOfFrameOutsideTheScreen(t *testing.T) {
+	img := image.NewPaletted(image.Rect(3, 3, 5, 5), color.Palette{color.Black, color.White})
+	var buf bytes.Buffer
+	if err := gifenc.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	b := buf.Bytes()
+	b[6], b[7], b[8], b[9] = 4, 0, 4, 0
+	if out := thumbnail(t, b); !isWebp(out) {
+		t.Fatalf("expected a webp thumbnail, got %d bytes", len(out))
+	}
+}
+
+// A 1x1 GIF whose single pixel uses colour index 3 while the colour table has 2 entries.
+// Built by hand so the file carries exactly that index.
+var gifWithColourIndexOutsideTheTable = []byte{
+	'G', 'I', 'F', '8', '9', 'a',
+	0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, // screen 1x1, global colour table of 2 entries
+	0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, // colour table: black, white
+	0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // frame 1x1 at (0,0)
+	0x02, 0x02, 0x5C, 0x01, 0x00, // LZW min code size 2, codes: clear, 3, end
+	0x3B,
+}
+
+func TestGifThumbnailWithColourIndexOutsideTheTable(t *testing.T) {
+	if out := thumbnail(t, gifWithColourIndexOutsideTheTable); !isWebp(out) {
+		t.Fatalf("expected a webp thumbnail, got %d bytes", len(out))
 	}
 }

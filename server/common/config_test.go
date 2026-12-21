@@ -80,6 +80,61 @@ func TestConfigSetOnMissingElementReleasesTheLock(t *testing.T) {
 	}
 }
 
+// formValue reads a value straight from the form tree, the copy Save writes to disk.
+func formValue(t *testing.T, c *Configuration, title string, name string) interface{} {
+	t.Helper()
+	for i := range c.Form {
+		if c.Form[i].Title != title {
+			continue
+		}
+		for j := range c.Form[i].Elmnts {
+			if c.Form[i].Elmnts[j].Name == name {
+				return c.Form[i].Elmnts[j].Value
+			}
+		}
+	}
+	t.Fatalf("config key %s.%s not found", title, name)
+	return nil
+}
+
+// Regression test: declaring a new key appends to the form's element slice, which can move
+// it to a new array. The cache still pointed at the old array, so a later write of a sibling
+// key went to a copy that Save never writes, and was lost.
+func TestConfigWriteAfterNewKeyInSameFormReachesTheTree(t *testing.T) {
+	c := NewConfiguration()
+	_ = c.Get("general.name").String() // cache a pointer into general's elements
+	_ = c.Get("general.brand_new_key").String()
+	c.Get("general.name").setValue("renamed")
+
+	if got := formValue(t, &c, "general", "name"); got != "renamed" {
+		t.Fatalf("general.name in the tree = %v, want renamed: the write went to a stale copy", got)
+	}
+}
+
+// Regression test: MarshalJSON (the private config sent to the admin) walked the form tree
+// without the lock while Get could append a new key to it.
+func TestConfigMarshalJSONWhileKeysAreAdded(t *testing.T) {
+	c := NewConfiguration()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 300; i++ {
+			_ = c.Get("features.dynamic.key_" + string(rune('a'+i%26)) + string(rune('a'+i/26%26))).String()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			if _, err := c.MarshalJSON(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
 func TestConfigGetFallsBackToDefaultWhenValueIsNil(t *testing.T) {
 	c := NewConfiguration()
 	if got := c.Get("general.port").Int(); got != 8334 {

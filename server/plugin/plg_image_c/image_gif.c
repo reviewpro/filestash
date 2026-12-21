@@ -32,15 +32,16 @@ int gif_to_webp(int inputDesc, int outputDesc, int targetSize) {
     goto CLEANUP_AND_ABORT;
   }
   DEBUG("after gif opened");
-  if (DGifSlurp2(gif) != GIF_OK) {
-    status = 1;
-    goto CLEANUP_AND_ABORT_A;
-  }
   int width = gif->SWidth;
   int height = gif->SHeight;
   // The logical screen size comes from the file and is attacker controlled: refuse an empty
   // screen, and one so large that the RGBA canvas would exhaust memory or overflow width*height*4.
+  // It is checked before decoding, as DGifSlurp2 already allocates the first frame.
   if (width <= 0 || height <= 0 || (size_t)width * (size_t)height > GIF_MAX_PIXELS) {
+    status = 1;
+    goto CLEANUP_AND_ABORT_A;
+  }
+  if (DGifSlurp2(gif) != GIF_OK) {
     status = 1;
     goto CLEANUP_AND_ABORT_A;
   }
@@ -162,7 +163,9 @@ int DGifSlurp2(GifFileType *GifFile) {
         return GIF_ERROR;
       }
       ImageSize = sp->ImageDesc.Width * sp->ImageDesc.Height;
-      if (ImageSize > (SIZE_MAX / sizeof(GifPixelType))) {
+      // the frame size is attacker controlled and well-compressed pixels cost almost nothing
+      // in the file: cap it like the screen before allocating its raster
+      if (ImageSize > GIF_MAX_PIXELS || ImageSize > (SIZE_MAX / sizeof(GifPixelType))) {
         return GIF_ERROR;
       }
       sp->RasterBits = (unsigned char *)reallocarray(NULL, ImageSize, sizeof(GifPixelType));

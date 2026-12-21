@@ -13,9 +13,14 @@ import (
 
 var logpath = GetAbsolutePath(LOG_PATH, "access.log")
 
+// AdminSessionGet tells the admin console whether the visitor holds a valid admin session.
+//
+// With no admin password configured it answers false: AdminOnly refuses every admin request
+// in that state, so reporting a session would open a console whose every call fails. The
+// login form then shows "Missing admin account" from AdminSessionAuthenticate.
 func AdminSessionGet(ctx *App, res http.ResponseWriter, req *http.Request) {
 	if admin := Config.Get("auth.admin").String(); admin == "" {
-		SendSuccessResult(res, true)
+		SendSuccessResult(res, false)
 		return
 	}
 	obfuscate := func() string {

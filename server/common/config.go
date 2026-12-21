@@ -242,14 +242,18 @@ func (this *Configuration) Load() error {
 		return err
 	}
 
-	// Extract enabled backends
-	this.Conn = func(cFile []byte) []map[string]interface{} {
+	// Extract enabled backends. The slice is replaced, never modified in place, so readers
+	// that took it through Connections keep a consistent copy.
+	conn := func(cFile []byte) []map[string]interface{} {
 		var d struct {
 			Connections []map[string]interface{} `json:"connections"`
 		}
 		json.Unmarshal(cFile, &d)
 		return d.Connections
 	}(cFile)
+	this.mu.Lock()
+	this.Conn = conn
+	this.mu.Unlock()
 
 	// Hydrate Config with data coming from the config file
 	d := JsonIterator(string(cFile))
@@ -316,10 +320,12 @@ func (this *Configuration) Initialise() {
 		key := RandomString(16)
 		this.Get("general.secret_key").Set(key)
 	}
+	this.mu.Lock()
 	if len(this.Conn) == 0 {
 		this.Conn = []map[string]interface{}{}
 		shouldSave = true
 	}
+	this.mu.Unlock()
 
 	if shouldSave {
 		this.Save()
@@ -327,9 +333,19 @@ func (this *Configuration) Initialise() {
 	InitSecretDerivate(this.Get("general.secret_key").String())
 }
 
+// Save writes the whole configuration, values and connections, to the config file.
 func (this *Configuration) Save() {
-	// convert config data to an appropriate json struct
-	form := append(this.Form, Form{Title: "connections"})
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	this.save()
+}
+
+// save is Save for callers that already hold the lock (Set, Default), as the mutex is not
+// reentrant.
+func (this *Configuration) save() {
+	// convert config data to an appropriate json struct; the full slice expression makes
+	// append copy, so it never writes into spare capacity of this.Form
+	form := append(this.Form[:len(this.Form):len(this.Form)], Form{Title: "connections"})
 	v := Form{Form: form}.ToJSON(func(el FormElement) string {
 		a, e := json.Marshal(el.Value)
 		if e != nil {
@@ -374,7 +390,7 @@ func (this *Configuration) Export() interface{} {
 		DisplayHidden:           this.Get("general.display_hidden").Bool(),
 		Name:                    this.Get("general.name").String(),
 		UploadButton:            this.Get("general.upload_button").Bool(),
-		Connections:             this.Conn,
+		Connections:             this.Connections(),
 		SharedLinkDefaultAccess: this.Get("features.share.default_access").String(),
 		SharedLinkRedirect:      this.Get("features.share.redirect").String(),
 		Logout:                  this.Get("general.logout").String(),
@@ -422,6 +438,15 @@ func (this *Configuration) Export() interface{} {
 	}
 }
 
+// Connections returns the configured backend connections. The slice is replaced, never
+// modified in place, when the configuration is reloaded, so the caller may range over it
+// without holding the lock.
+func (this *Configuration) Connections() []map[string]interface{} {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	return this.Conn
+}
+
 // Get returns a handle on the element at key, a dot-separated path such as "auth.admin".
 //
 // A key that does not exist yet is created as a hidden element, so Schema and Default can
@@ -430,6 +455,7 @@ func (this *Configuration) Export() interface{} {
 // so a concurrent Get of another key could change what this caller read, which let an
 // anonymous request see an empty "auth.admin" and pass AdminOnly.
 func (this *Configuration) Get(key string) *ConfigElement {
+	appended := false
 	var traverse func(forms *[]Form, path []string) *FormElement
 	traverse = func(forms *[]Form, path []string) *FormElement {
 		if len(path) == 0 {
@@ -448,6 +474,7 @@ func (this *Configuration) Get(key string) *ConfigElement {
 					}
 					// 2) `formElement` does not exist, let's create it.
 					(*forms)[i].Elmnts = append(currentForm.Elmnts, FormElement{Name: path[1], Type: "hidden"})
+					appended = true
 					return &(*forms)[i].Elmnts[len(currentForm.Elmnts)]
 				} else {
 					// we are NOT on a leaf, let's continue our tree transversal
@@ -467,6 +494,11 @@ func (this *Configuration) Get(key string) *ConfigElement {
 		el = tmp.(*FormElement)
 	} else {
 		el = traverse(&this.Form, strings.Split(key, "."))
+		if appended {
+			// a new element was appended, which can move its form's elements to a new
+			// array: the cached pointers to its siblings would then point at a stale copy
+			this.cache.Clear()
+		}
 		this.cache.Set(key, el)
 	}
 	this.mu.Unlock()
@@ -512,7 +544,7 @@ func (this *ConfigElement) Default(value interface{}) *ConfigElement {
 	defer this.root.mu.Unlock()
 	if this.el.Default == nil {
 		this.el.Default = value
-		this.root.Save()
+		this.root.save()
 	} else if this.el.Default != value {
 		Log.Debug("Attempt to set multiple default config value => %+v", *this.el)
 	}
@@ -530,7 +562,7 @@ func (this *ConfigElement) Set(value interface{}) *ConfigElement {
 	this.root.cache.Clear()
 	if this.el.Value != value {
 		this.el.Value = value
-		this.root.Save()
+		this.root.save()
 	}
 	return this
 }
@@ -596,8 +628,13 @@ func (this *ConfigElement) Interface() interface{} {
 	return this.el.Default
 }
 
+// MarshalJSON renders the full private configuration, secrets included, for the admin
+// console. It holds the lock while it walks the tree, so a concurrent Get that adds a key
+// cannot change the tree under it.
 func (this *Configuration) MarshalJSON() ([]byte, error) {
-	form := this.Form
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	form := this.Form[:len(this.Form):len(this.Form)]
 	form = append(form, Form{
 		Title: "constant",
 		Elmnts: []FormElement{
