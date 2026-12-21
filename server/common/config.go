@@ -124,7 +124,7 @@ func NewConfiguration() Configuration {
 						Title: "protection",
 						Elmnts: []FormElement{
 							FormElement{Name: "iframe", Type: "text", Default: "", Description: "list of domains who can use the application from an iframe. eg: https://example.com"},
-							FormElement{Name: "enable_chromecast", Type: "boolean", Default: true, Description: "Enable users to stream content on a chromecast device. This feature requires the browser to access google's server to download the chromecast SDK."},
+							FormElement{Name: "enable_chromecast", Type: "boolean", Default: false, Description: "Enable users to stream content on a chromecast device. This feature requires the browser to access google's server to download the chromecast SDK. Off by default: casting passes the session token in the URL, which this server no longer accepts, so casting does not authenticate."},
 							FormElement{Name: "signature", Type: "text", Default: "", Description: "Enforce signature when using URL parameters in the authentication process"},
 						},
 					},
