@@ -7,6 +7,7 @@ import (
 	"github.com/tidwall/sjson"
 	"os"
 	"os/user"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -16,13 +17,27 @@ var (
 	Config Configuration
 )
 
+// Configuration is the process-wide settings tree, read by every request.
+//
+// mu guards the form tree and the values of its elements: Get, and every read or write made
+// through the ConfigElement it returns, take it. Configuration keeps no per-request state, so
+// concurrent requests can read different keys without seeing each other's values.
 type Configuration struct {
-	onChange       []ChangeListener
-	mu             sync.Mutex
-	currentElement *FormElement
-	cache          KeyValueStore
-	Form           []Form
-	Conn           []map[string]interface{}
+	onChange []ChangeListener
+	mu       sync.Mutex
+	cache    KeyValueStore
+	Form     []Form
+	Conn     []map[string]interface{}
+}
+
+// ConfigElement is a handle on one key of a Configuration, returned by Configuration.Get.
+//
+// Each Get returns its own handle, so the element a caller reads is always the one it asked
+// for. A handle on an empty key has no element: it reads as nil (String "", Int 0, Bool false)
+// and ignores Schema, Default and Set.
+type ConfigElement struct {
+	root *Configuration
+	el   *FormElement
 }
 
 type Form struct {
@@ -239,9 +254,9 @@ func (this *Configuration) Load() error {
 	// Hydrate Config with data coming from the config file
 	d := JsonIterator(string(cFile))
 	for i := range d {
-		this = this.Get(d[i].Path)
-		if this.Interface() != d[i].Value {
-			this.currentElement.Value = d[i].Value
+		el := this.Get(d[i].Path)
+		if el.Interface() != d[i].Value {
+			el.setValue(d[i].Value)
 		}
 	}
 	this.cache.Clear()
@@ -284,10 +299,6 @@ func JsonIterator(json string) []JSONIterator {
 
 	recurJSON(gjson.Parse(json), "")
 	return j
-}
-
-func (this *Configuration) Debug() *FormElement {
-	return this.currentElement
 }
 
 func (this *Configuration) Initialise() {
@@ -411,7 +422,14 @@ func (this *Configuration) Export() interface{} {
 	}
 }
 
-func (this *Configuration) Get(key string) *Configuration {
+// Get returns a handle on the element at key, a dot-separated path such as "auth.admin".
+//
+// A key that does not exist yet is created as a hidden element, so Schema and Default can
+// declare it. An empty key returns a handle with no element. The handle belongs to the caller
+// alone: the earlier version kept the selected element in a field shared by every request,
+// so a concurrent Get of another key could change what this caller read, which let an
+// anonymous request see an empty "auth.admin" and pass AdminOnly.
+func (this *Configuration) Get(key string) *ConfigElement {
 	var traverse func(forms *[]Form, path []string) *FormElement
 	traverse = func(forms *[]Form, path []string) *FormElement {
 		if len(path) == 0 {
@@ -443,58 +461,93 @@ func (this *Configuration) Get(key string) *Configuration {
 	}
 
 	// increase speed (x4 with our bench) by using a cache
+	var el *FormElement
 	this.mu.Lock()
-	tmp := this.cache.Get(key)
-	if tmp == nil {
-		this.currentElement = traverse(&this.Form, strings.Split(key, "."))
-		this.cache.Set(key, this.currentElement)
+	if tmp := this.cache.Get(key); tmp != nil {
+		el = tmp.(*FormElement)
 	} else {
-		this.currentElement = tmp.(*FormElement)
+		el = traverse(&this.Form, strings.Split(key, "."))
+		this.cache.Set(key, el)
 	}
 	this.mu.Unlock()
-	return this
+	return &ConfigElement{root: this, el: el}
 }
 
-func (this *Configuration) Schema(fn func(*FormElement) *FormElement) *Configuration {
-	fn(this.currentElement)
-	this.cache.Clear()
-	return this
-}
-
-func (this *Configuration) Default(value interface{}) *Configuration {
-	if this.currentElement == nil {
+// Schema lets fn describe the element (type, default, description, options) and returns the
+// same handle.
+//
+// fn runs on a copy and without the lock, because many callbacks read other keys through
+// Config.Get, which takes the same non-reentrant mutex. The copy is written back under the
+// lock. When fn leaves Value untouched, the current Value is kept, so a Set made while fn
+// ran is not lost.
+func (this *ConfigElement) Schema(fn func(*FormElement) *FormElement) *ConfigElement {
+	if this.el == nil {
 		return this
 	}
+	this.root.mu.Lock()
+	tmp := *this.el
+	this.root.mu.Unlock()
 
-	this.mu.Lock()
-	if this.currentElement.Default == nil {
-		this.currentElement.Default = value
-		this.Save()
-	} else {
-		if this.currentElement.Default != value {
-			Log.Debug("Attempt to set multiple default config value => %+v", this.currentElement)
-		}
+	before := tmp.Value
+	fn(&tmp)
+
+	this.root.mu.Lock()
+	current := this.el.Value
+	*this.el = tmp
+	if reflect.DeepEqual(tmp.Value, before) {
+		this.el.Value = current
 	}
-	this.mu.Unlock()
+	this.root.mu.Unlock()
+	this.root.cache.Clear()
 	return this
 }
 
-func (this *Configuration) Set(value interface{}) *Configuration {
-	this.mu.Lock()
-	if this.currentElement == nil {
+// Default sets the element's default value the first time it is called, and saves the config
+// file. Later calls with another value are ignored and logged at debug level.
+func (this *ConfigElement) Default(value interface{}) *ConfigElement {
+	if this.el == nil {
 		return this
 	}
-
-	this.cache.Clear()
-	if this.currentElement.Value != value {
-		this.currentElement.Value = value
-		this.Save()
+	this.root.mu.Lock()
+	defer this.root.mu.Unlock()
+	if this.el.Default == nil {
+		this.el.Default = value
+		this.root.Save()
+	} else if this.el.Default != value {
+		Log.Debug("Attempt to set multiple default config value => %+v", *this.el)
 	}
-	this.mu.Unlock()
 	return this
 }
 
-func (this *Configuration) String() string {
+// Set stores value and saves the config file when the value changed. It does nothing on a
+// handle with no element.
+func (this *ConfigElement) Set(value interface{}) *ConfigElement {
+	if this.el == nil {
+		return this
+	}
+	this.root.mu.Lock()
+	defer this.root.mu.Unlock()
+	this.root.cache.Clear()
+	if this.el.Value != value {
+		this.el.Value = value
+		this.root.Save()
+	}
+	return this
+}
+
+// setValue stores value in memory only, without saving: Load uses it to hydrate the tree
+// from the file it has just read.
+func (this *ConfigElement) setValue(value interface{}) {
+	if this.el == nil {
+		return
+	}
+	this.root.mu.Lock()
+	this.el.Value = value
+	this.root.mu.Unlock()
+}
+
+// String returns the value as a string, or "" when it is nil or not a string.
+func (this *ConfigElement) String() string {
 	val := this.Interface()
 	switch val.(type) {
 	case string:
@@ -505,7 +558,8 @@ func (this *Configuration) String() string {
 	return ""
 }
 
-func (this *Configuration) Int() int {
+// Int returns the value as an int, or 0 when it is nil or not a number.
+func (this *ConfigElement) Int() int {
 	val := this.Interface()
 	switch val.(type) {
 	case float64:
@@ -518,7 +572,8 @@ func (this *Configuration) Int() int {
 	return 0
 }
 
-func (this *Configuration) Bool() bool {
+// Bool returns the value as a bool, or false when it is nil or not a bool.
+func (this *ConfigElement) Bool() bool {
 	val := this.Interface()
 	switch val.(type) {
 	case bool:
@@ -527,15 +582,18 @@ func (this *Configuration) Bool() bool {
 	return false
 }
 
-func (this *Configuration) Interface() interface{} {
-	if this.currentElement == nil {
+// Interface returns the stored value, or the default when no value is stored, or nil on a
+// handle with no element. It reads under the lock so it never sees a half-written Set.
+func (this *ConfigElement) Interface() interface{} {
+	if this.el == nil {
 		return nil
 	}
-	val := this.currentElement.Value
-	if val == nil {
-		val = this.currentElement.Default
+	this.root.mu.Lock()
+	defer this.root.mu.Unlock()
+	if this.el.Value != nil {
+		return this.el.Value
 	}
-	return val
+	return this.el.Default
 }
 
 func (this *Configuration) MarshalJSON() ([]byte, error) {

@@ -25,30 +25,40 @@ func LoggedInOnly(fn HandlerFunc) HandlerFunc {
 	})
 }
 
+// AdminOnly lets the request reach fn only with a valid admin token, from the
+// "Authorization: Bearer" header or the admin cookie. Every other request gets 403.
+//
+// It fails closed: when no admin password is configured (auth.admin is empty) it refuses
+// every request instead of opening the admin API, so a missing or misread password can never
+// grant admin access. A new installation therefore sets the admin password through the
+// ADMIN_PASSWORD environment variable, which Configuration.Initialise stores at start-up.
 func AdminOnly(fn HandlerFunc) HandlerFunc {
 	return HandlerFunc(func(ctx *App, res http.ResponseWriter, req *http.Request) {
-		if admin := Config.Get("auth.admin").String(); admin != "" {
-			authStr := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
-			if authStr == "" {
-				c, err := req.Cookie(COOKIE_NAME_ADMIN)
-				if err != nil {
-					SendErrorResult(res, ErrPermissionDenied)
-					return
-				}
-				authStr = c.Value
-			}
-			str, err := DecryptString(SECRET_KEY_DERIVATE_FOR_ADMIN, authStr)
+		if admin := Config.Get("auth.admin").String(); admin == "" {
+			Log.Warning("[admin] request refused: no admin password is configured, set ADMIN_PASSWORD")
+			SendErrorResult(res, ErrPermissionDenied)
+			return
+		}
+		authStr := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		if authStr == "" {
+			c, err := req.Cookie(COOKIE_NAME_ADMIN)
 			if err != nil {
 				SendErrorResult(res, ErrPermissionDenied)
 				return
 			}
-			token := AdminToken{}
-			json.Unmarshal([]byte(str), &token)
+			authStr = c.Value
+		}
+		str, err := DecryptString(SECRET_KEY_DERIVATE_FOR_ADMIN, authStr)
+		if err != nil {
+			SendErrorResult(res, ErrPermissionDenied)
+			return
+		}
+		token := AdminToken{}
+		json.Unmarshal([]byte(str), &token)
 
-			if token.IsValid() == false || token.IsAdmin() == false {
-				SendErrorResult(res, ErrPermissionDenied)
-				return
-			}
+		if token.IsValid() == false || token.IsAdmin() == false {
+			SendErrorResult(res, ErrPermissionDenied)
+			return
 		}
 		fn(ctx, res, req)
 	})
