@@ -201,23 +201,24 @@ func FileLs(ctx *App, res http.ResponseWriter, req *http.Request) {
 	SendSuccessResultsWithMetadata(res, files, perms)
 }
 
-// activeContentTypes are the media types a browser renders as a document that can run script
-// or submit forms when a user file is opened directly, from a link or a new tab.
-var activeContentTypes = map[string]bool{
-	"text/html":             true,
-	"application/xhtml+xml": true,
-	"image/svg+xml":         true,
-	"text/xml":              true,
-	"application/xml":       true,
-	"text/xsl":              true,
-	"application/xslt+xml":  true,
-}
-
-// isActiveContent reports whether contentType (with or without parameters such as charset)
-// is one of activeContentTypes. An empty or unparsable type is not active.
-func isActiveContent(contentType string) bool {
+// isInlineContent reports whether a user file of contentType (with or without parameters
+// such as charset) may be shown inline when opened directly, from a link or a new tab: plain
+// text, PDF, and image, audio and video types except SVG. Every other type, including HTML,
+// SVG, XML and an empty or unknown type, may render as a document able to run script or
+// submit forms on the portal's origin, so it is downloaded instead. The viewers are not
+// affected: they read files through XHR, <img>, <video> and <audio>, which ignore
+// Content-Disposition.
+func isInlineContent(contentType string) bool {
 	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
-	return activeContentTypes[mediaType]
+	switch {
+	case mediaType == "text/plain", mediaType == "application/pdf":
+		return true
+	case mediaType == "image/svg+xml":
+		return false
+	case strings.HasPrefix(mediaType, "image/"), strings.HasPrefix(mediaType, "audio/"), strings.HasPrefix(mediaType, "video/"):
+		return true
+	}
+	return false
 }
 
 // setCatSecurityHeaders sets the headers that keep a user file served by FileCat from acting
@@ -225,17 +226,17 @@ func isActiveContent(contentType string) bool {
 //
 // The Content-Security-Policy blocks inline script, plugins and form submission
 // (form-action 'none'), so an uploaded HTML page cannot collect what a visitor types; it is
-// skipped when the administrator set features.protection.disable_csp. A file whose type the
-// browser would render as a document (see activeContentTypes) is always sent as an
-// attachment, so opening its link downloads it instead of rendering it on the portal's
-// origin. downloadName, when not empty, names the download for every type.
+// skipped when the administrator set features.protection.disable_csp. A file whose type is
+// not safe to show inline (see isInlineContent) is always sent as an attachment, so opening
+// its link downloads it instead of rendering it on the portal's origin. downloadName, when
+// not empty, names the download for every type.
 func setCatSecurityHeaders(header http.Header, disableCSP bool, downloadName string) {
 	if disableCSP == false {
 		header.Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; font-src data:; script-src-elem 'self'; form-action 'none'")
 	}
 	if downloadName != "" {
 		header.Set("Content-Disposition", "attachment; filename=\""+downloadName+"\"")
-	} else if isActiveContent(header.Get("Content-Type")) {
+	} else if !isInlineContent(header.Get("Content-Type")) {
 		header.Set("Content-Disposition", "attachment")
 	}
 }

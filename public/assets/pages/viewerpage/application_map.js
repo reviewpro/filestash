@@ -78,7 +78,16 @@ export async function init($root) {
     ]);
 }
 
-function loadGeoJSON(map, content) {
+/**
+ * Draws a GeoJSON document on a Leaflet map: one layer per `properties.group`, with the
+ * popups described by `properties.name` and `properties["popup::type"|"popup::content"]`.
+ * Every string from the document is shown as text, or sanitized when the popup type is
+ * "html", because the document is a user's file. Exported for the tests.
+ *
+ * @param {object} map - Leaflet map
+ * @param {object} content - GeoJSON document; at most 10000 features are drawn
+ */
+export function loadGeoJSON(map, content) {
     const overlay = { global: window.L.layerGroup([]) };
     let n = 0;
     const geojson = window.L.geoJSON(content, {
@@ -146,5 +155,9 @@ function loadGeoJSON(map, content) {
     // display everything
     Object.keys(overlay).forEach((key) => overlay[key].addTo(map));
     delete overlay["global"];
-    if (Object.keys(overlay).length > 0) window.L.control.layers({}, overlay).addTo(map);
+    // The group names come from the user's file and Leaflet's layer control writes each name
+    // with innerHTML, so the names are escaped before they reach it.
+    const labelledOverlay = {};
+    Object.keys(overlay).forEach((key) => labelledOverlay[safe(String(key))] = overlay[key]);
+    if (Object.keys(labelledOverlay).length > 0) window.L.control.layers({}, labelledOverlay).addTo(map);
 }

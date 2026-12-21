@@ -165,6 +165,15 @@ func TestConfigMarshalJSONWhileKeysAreAdded(t *testing.T) {
 	wg.Wait()
 }
 
+// Casting passed the session token in the URL, which the server no longer reads, so the
+// feature is off unless an administrator turns it on.
+func TestConfigChromecastIsOffByDefault(t *testing.T) {
+	c := NewConfiguration()
+	if c.Get("features.protection.enable_chromecast").Bool() {
+		t.Fatal("enable_chromecast defaults to true")
+	}
+}
+
 func TestConfigGetFallsBackToDefaultWhenValueIsNil(t *testing.T) {
 	c := NewConfiguration()
 	if got := c.Get("general.port").Int(); got != 8334 {
