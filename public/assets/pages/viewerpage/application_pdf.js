@@ -56,7 +56,9 @@ async function ctrlPDFJs(render, { getFilename, getDownloadUrl }) {
     const createBr = () => $container.appendChild(createElement(`<div style="height:${document.body.clientWidth > 600 ? 20 : 5}px">&nbsp;</div>`));
     const removeLoader = createLoader($container);
     const base = qs(document.head, "base").getAttribute("href");
-    effect(rxjs.from(window.pdfjsLib.getDocument(base + getDownloadUrl()).promise).pipe(
+    // isEvalSupported: false stops pdf.js from compiling font programs with `new Function`,
+    // which let a crafted PDF run script on the portal (CVE-2024-4367, vendored pdf.js 4.0.269)
+    effect(rxjs.from(window.pdfjsLib.getDocument({ url: base + getDownloadUrl(), isEvalSupported: false }).promise).pipe(
         removeLoader,
         rxjs.mergeMap(async(pdf) => {
             createBr();

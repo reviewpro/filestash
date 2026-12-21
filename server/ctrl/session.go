@@ -49,7 +49,20 @@ func SessionGet(ctx *App, res http.ResponseWriter, req *http.Request) {
 	SendSuccessResult(res, r)
 }
 
+// SessionAuthenticate opens a session from connection parameters posted by the client
+// (POST /api/session): backend type, host, port, user name, password.
+//
+// When an authentication middleware is configured (middleware.identity_provider.type), it
+// refuses with 403: sessions then open only through SessionAuthMiddleware, which builds the
+// connection parameters from the administrator's attribute mapping and runs the checks that
+// depend on it, such as the SFTP IP allow-list. Without this, an anonymous caller could post
+// any host and port and make the server connect there.
 func SessionAuthenticate(ctx *App, res http.ResponseWriter, req *http.Request) {
+	if Config.Get("middleware.identity_provider.type").String() != "" {
+		Log.Info("[auth] action=authenticate refused: sessions open through the authentication middleware only ip=%s", ip(req))
+		SendErrorResult(res, ErrNotAllowed)
+		return
+	}
 	ctx.Body["timestamp"] = time.Now().Format(time.RFC3339)
 	session := model.MapStringInterfaceToMapStringString(ctx.Body)
 	session["path"] = EnforceDirectory(session["path"])

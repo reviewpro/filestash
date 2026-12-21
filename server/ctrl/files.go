@@ -201,6 +201,45 @@ func FileLs(ctx *App, res http.ResponseWriter, req *http.Request) {
 	SendSuccessResultsWithMetadata(res, files, perms)
 }
 
+// activeContentTypes are the media types a browser renders as a document that can run script
+// or submit forms when a user file is opened directly, from a link or a new tab.
+var activeContentTypes = map[string]bool{
+	"text/html":             true,
+	"application/xhtml+xml": true,
+	"image/svg+xml":         true,
+	"text/xml":              true,
+	"application/xml":       true,
+	"text/xsl":              true,
+	"application/xslt+xml":  true,
+}
+
+// isActiveContent reports whether contentType (with or without parameters such as charset)
+// is one of activeContentTypes. An empty or unparsable type is not active.
+func isActiveContent(contentType string) bool {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	return activeContentTypes[mediaType]
+}
+
+// setCatSecurityHeaders sets the headers that keep a user file served by FileCat from acting
+// as a page of the portal.
+//
+// The Content-Security-Policy blocks inline script, plugins and form submission
+// (form-action 'none'), so an uploaded HTML page cannot collect what a visitor types; it is
+// skipped when the administrator set features.protection.disable_csp. A file whose type the
+// browser would render as a document (see activeContentTypes) is always sent as an
+// attachment, so opening its link downloads it instead of rendering it on the portal's
+// origin. downloadName, when not empty, names the download for every type.
+func setCatSecurityHeaders(header http.Header, disableCSP bool, downloadName string) {
+	if disableCSP == false {
+		header.Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; font-src data:; script-src-elem 'self'; form-action 'none'")
+	}
+	if downloadName != "" {
+		header.Set("Content-Disposition", "attachment; filename=\""+downloadName+"\"")
+	} else if isActiveContent(header.Get("Content-Type")) {
+		header.Set("Content-Disposition", "attachment")
+	}
+}
+
 func FileCat(ctx *App, res http.ResponseWriter, req *http.Request) {
 	var (
 		file              io.ReadCloser
@@ -410,12 +449,7 @@ func FileCat(ctx *App, res http.ResponseWriter, req *http.Request) {
 	if contentLength >= 0 {
 		header.Set("Content-Length", fmt.Sprintf("%d", contentLength))
 	}
-	if disable_csp() == false {
-		header.Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; font-src data:; script-src-elem 'self'")
-	}
-	if fname := query.Get("name"); fname != "" {
-		header.Set("Content-Disposition", "attachment; filename=\""+fname+"\"")
-	}
+	setCatSecurityHeaders(header, disable_csp(), query.Get("name"))
 	header.Set("Accept-Ranges", "bytes")
 
 	if req.Method != "HEAD" {
