@@ -1,6 +1,7 @@
 import { createElement, nop } from "../../lib/skeleton/index.js";
 import rxjs, { effect } from "../../lib/rx.js";
 import { qs, safe } from "../../lib/dom.js";
+import { sanitizeHTML, textNode } from "../../lib/sanitize_html.js";
 import ajax from "../../lib/ajax.js";
 import { load as loadPlugin } from "../../model/plugin.js";
 import { loadCSS, loadJS } from "../../helpers/loader.js";
@@ -12,6 +13,19 @@ import { renderMenubar, buttonDownload } from "./component_menubar.js";
 
 class IMap {
     toGeoJSON() { throw new Error("NOT_IMPLEMENTED"); }
+}
+
+/**
+ * Wraps a popup string from the user's file in an element, so Leaflet shows it as text
+ * rather than parsing it as HTML.
+ *
+ * @param {string} str - popup text; null and undefined show an empty popup
+ * @returns {HTMLElement}
+ */
+function textPopup(str) {
+    const $label = window.L.DomUtil.create("div", "");
+    $label.appendChild(textNode(str));
+    return $label;
 }
 
 export default async function(render, { mime, getDownloadUrl = nop, getFilename = nop, acl$ = rxjs.EMPTY }) {
@@ -89,16 +103,18 @@ function loadGeoJSON(map, content) {
             if (n > 10000) return;
             const { group = "global", ...props } = feature.properties || {};
             const featureObject = (function() {
-                if (props["name"]) shape = shape.bindPopup(props["name"]);
+                // The popup strings come from the user's file: Leaflet inserts a string popup as
+                // HTML, so text is passed as a text node and "html" popups go through
+                // sanitizeHTML instead of innerHTML.
+                if (props["name"]) shape = shape.bindPopup(textPopup(props["name"]));
                 switch (props["popup::type"]) {
                 case "text":
-                    shape = shape.bindPopup(props["popup::content"]);
+                    shape = shape.bindPopup(textPopup(props["popup::content"]));
                     break;
                 case "html":
                     shape = shape.bindPopup((function() {
                         const $richLabel = window.L.DomUtil.create("div", "");
-                        $richLabel.innerHTML = props["popup::content"];
-                        if ($richLabel.querySelector("script")) $richLabel.innerHTML = `__BLOCKED_CONTENT__`;
+                        $richLabel.appendChild(sanitizeHTML(props["popup::content"]));
                         return $richLabel;
                     })(), {
                         className: "leaflet-measure-resultpopup",

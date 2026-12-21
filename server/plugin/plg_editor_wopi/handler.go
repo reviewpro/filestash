@@ -128,7 +128,12 @@ func wopiToCommonAPI(fn HandlerFunc) HandlerFunc {
 			urlQuery.Set("share", shareID)
 			urlQuery.Del("access_key")
 		} else {
-			urlQuery.Set("authorization", urlQuery.Get("access_token"))
+			// the office server sends the session token as access_token; hand it to
+			// SessionStart as a bearer header, as session tokens are not read from the URL
+			if token := urlQuery.Get("access_token"); token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			urlQuery.Del("access_token")
 			urlQuery.Del("access_key")
 		}
 		req.URL.RawQuery = urlQuery.Encode()
