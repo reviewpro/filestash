@@ -2,6 +2,9 @@
     "general": {
     },
     "features": {
+        "server": {
+            "console_enable": false
+        }
     },
     "log": {
     },
