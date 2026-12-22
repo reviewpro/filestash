@@ -124,7 +124,7 @@ func NewConfiguration() Configuration {
 						Title: "protection",
 						Elmnts: []FormElement{
 							FormElement{Name: "iframe", Type: "text", Default: "", Description: "list of domains who can use the application from an iframe. eg: https://example.com"},
-							FormElement{Name: "enable_chromecast", Type: "boolean", Default: false, Description: "Enable users to stream content on a chromecast device. This feature requires the browser to access google's server to download the chromecast SDK. Off by default: casting passes the session token in the URL, which this server no longer accepts, so casting does not authenticate."},
+							FormElement{Name: "enable_chromecast", Type: "boolean", Default: false, Description: "Has no effect: casting is disabled in this build, as it needs the session token in the media URL and the server does not accept tokens from a URL."},
 							FormElement{Name: "signature", Type: "text", Default: "", Description: "Enforce signature when using URL parameters in the authentication process"},
 						},
 					},
@@ -430,10 +430,10 @@ func (this *Configuration) Export() interface{} {
 			}
 			return scheme + host
 		}(),
-		Version:          BUILD_REF,
-		// Chromecast stays hidden whatever features.protection.enable_chromecast says, including
-		// a value saved before it defaulted to false: casting authenticated with the session
-		// token in the URL, which the server no longer accepts or hands to page script.
+		Version: BUILD_REF,
+		// Chromecast stays hidden whatever features.protection.enable_chromecast says, a saved
+		// true included: casting needs the session token in the media URL, and the server
+		// neither accepts tokens from a URL nor hands them to page script.
 		EnableChromecast: false,
 		EnableShare:      this.Get("features.share.enable").Bool(),
 		EnableTags: func() bool {

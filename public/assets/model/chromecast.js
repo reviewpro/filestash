@@ -35,7 +35,7 @@ export const Chromecast = new class ChromecastManager {
     }
 
     createRequest(mediaInfo) {
-        // The session token is not put in the media URL: the server no longer accepts
+        // The session token is not put in the media URL: the server does not accept
         // tokens from the URL, and a URL leaks through logs and the Cast receiver.
         return new window.chrome.cast.media.LoadRequest(mediaInfo);
     }
