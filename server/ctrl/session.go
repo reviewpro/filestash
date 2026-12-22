@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -43,23 +44,82 @@ func SessionGet(ctx *App, res http.ResponseWriter, req *http.Request) {
 	r.IsAuth = true
 	r.Home = NewString(home)
 	r.Backend = backendID(ctx.Session)
-	if ctx.Share.Id == "" && Config.Get("features.protection.enable_chromecast").Bool() {
-		r.Authorization = ctx.Authorization
-	}
+	// The session token is not returned: it only served Chromecast, which passed it in a URL
+	// the server no longer reads, and page script has no other use for it (requests carry
+	// the session cookie).
 	SendSuccessResult(res, r)
+}
+
+// sftpAllowedHostsEnv is the variable that pins the SFTP destinations in plg_backend_sftp
+// (Sftp.Init refuses any other host when it is set).
+const sftpAllowedHostsEnv = "SFTP_ALLOWED_HOSTS"
+
+// middlewareBackendTypes returns the backend types of the connections the authentication
+// middleware opens: the connections whose label is listed in
+// middleware.attribute_mapping.related_backend (comma-separated). It returns an empty set when
+// no middleware is configured (middleware.identity_provider.type is empty) or it lists none.
+func middlewareBackendTypes() map[string]bool {
+	types := map[string]bool{}
+	if Config.Get("middleware.identity_provider.type").String() == "" {
+		return types
+	}
+	labels := map[string]bool{}
+	for _, label := range strings.Split(Config.Get("middleware.attribute_mapping.related_backend").String(), ",") {
+		if label = strings.TrimSpace(label); label != "" {
+			labels[label] = true
+		}
+	}
+	for _, conn := range Config.Connections() {
+		label, _ := conn["label"].(string)
+		kind, _ := conn["type"].(string)
+		if labels[label] && kind != "" {
+			types[kind] = true
+		}
+	}
+	return types
+}
+
+// clientDestinationAllowed reports whether a session posted by the client may connect where
+// it says. A destination chosen by the client is accepted only when the administrator fixed
+// it: a connection of the same type sets "hostname" (model.NewBackend then refuses any other
+// host), or, for sftp, SFTP_ALLOWED_HOSTS pins the destinations (Sftp.Init then refuses any
+// other host). An sftp session is always checked, as an empty hostname still makes the server
+// dial a port the client chose. Other sessions without a hostname (URL or local backends) are
+// left to model.NewBackend.
+func clientDestinationAllowed(session map[string]string) bool {
+	if session["hostname"] == "" && session["type"] != "sftp" {
+		return true
+	}
+	for _, conn := range Config.Connections() {
+		if kind, _ := conn["type"].(string); kind != session["type"] {
+			continue
+		}
+		if host, _ := conn["hostname"].(string); strings.TrimSpace(host) != "" {
+			return true
+		}
+	}
+	return session["type"] == "sftp" && strings.TrimSpace(os.Getenv(sftpAllowedHostsEnv)) != ""
 }
 
 // SessionAuthenticate opens a session from connection parameters posted by the client
 // (POST /api/session): backend type, host, port, user name, password.
 //
-// When an authentication middleware is configured (middleware.identity_provider.type), it
-// refuses with 403: sessions then open only through SessionAuthMiddleware, which builds the
-// connection parameters from the administrator's attribute mapping and runs the checks that
-// depend on it, such as the SFTP IP allow-list. Without this, an anonymous caller could post
-// any host and port and make the server connect there.
+// It refuses with 403, before any connection is made:
+//   - a backend type that the authentication middleware opens (middlewareBackendTypes): those
+//     sessions open only through SessionAuthMiddleware, which builds the connection from the
+//     administrator's attribute mapping and runs the checks that depend on it, such as the
+//     SFTP IP allow-list. Other configured connections keep this login form;
+//   - a destination the administrator did not fix (clientDestinationAllowed), so an anonymous
+//     caller cannot make the server connect to a host and port of their choice.
 func SessionAuthenticate(ctx *App, res http.ResponseWriter, req *http.Request) {
-	if Config.Get("middleware.identity_provider.type").String() != "" {
-		Log.Info("[auth] action=authenticate refused: sessions open through the authentication middleware only ip=%s", ip(req))
+	posted := model.MapStringInterfaceToMapStringString(ctx.Body)
+	if middlewareBackendTypes()[posted["type"]] {
+		Log.Info("[auth] action=authenticate refused: type %q opens through the authentication middleware only ip=%s", posted["type"], ip(req))
+		SendErrorResult(res, ErrNotAllowed)
+		return
+	}
+	if !clientDestinationAllowed(posted) {
+		Log.Info("[auth] action=authenticate refused: destination of type %q is not fixed by the administrator ip=%s", posted["type"], ip(req))
 		SendErrorResult(res, ErrNotAllowed)
 		return
 	}
