@@ -7,6 +7,7 @@ import (
 	"github.com/tidwall/sjson"
 	"os"
 	"os/user"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -16,13 +17,28 @@ var (
 	Config Configuration
 )
 
+// Configuration is the process-wide settings tree, read by every request.
+//
+// mu guards the form tree and the values of its elements: Get, and every read or write made
+// through the ConfigElement it returns, take it. Configuration keeps no per-request state, so
+// concurrent requests can read different keys without seeing each other's values.
 type Configuration struct {
-	onChange       []ChangeListener
-	mu             sync.Mutex
-	currentElement *FormElement
-	cache          KeyValueStore
-	Form           []Form
-	Conn           []map[string]interface{}
+	onChange []ChangeListener
+	mu       sync.Mutex
+	cache    KeyValueStore
+	Form     []Form
+	Conn     []map[string]interface{}
+}
+
+// ConfigElement is a handle on one key of a Configuration, returned by Configuration.Get.
+//
+// Each Get returns its own handle, so the element a caller reads is always the one it asked
+// for. It keeps the key, not a pointer to the element, and resolves the element under the lock
+// on each call, so it stays valid when other keys are added. A handle on an empty key has no
+// element: it reads as nil (String "", Int 0, Bool false) and ignores Schema, Default and Set.
+type ConfigElement struct {
+	root *Configuration
+	key  string
 }
 
 type Form struct {
@@ -227,21 +243,25 @@ func (this *Configuration) Load() error {
 		return err
 	}
 
-	// Extract enabled backends
-	this.Conn = func(cFile []byte) []map[string]interface{} {
+	// Extract enabled backends. The slice is replaced, never modified in place, so readers
+	// that took it through Connections keep a consistent copy.
+	conn := func(cFile []byte) []map[string]interface{} {
 		var d struct {
 			Connections []map[string]interface{} `json:"connections"`
 		}
 		json.Unmarshal(cFile, &d)
 		return d.Connections
 	}(cFile)
+	this.mu.Lock()
+	this.Conn = conn
+	this.mu.Unlock()
 
 	// Hydrate Config with data coming from the config file
 	d := JsonIterator(string(cFile))
 	for i := range d {
-		this = this.Get(d[i].Path)
-		if this.Interface() != d[i].Value {
-			this.currentElement.Value = d[i].Value
+		el := this.Get(d[i].Path)
+		if el.Interface() != d[i].Value {
+			el.setValue(d[i].Value)
 		}
 	}
 	this.cache.Clear()
@@ -286,10 +306,6 @@ func JsonIterator(json string) []JSONIterator {
 	return j
 }
 
-func (this *Configuration) Debug() *FormElement {
-	return this.currentElement
-}
-
 func (this *Configuration) Initialise() {
 	shouldSave := false
 	if env := os.Getenv("ADMIN_PASSWORD"); env != "" {
@@ -305,10 +321,12 @@ func (this *Configuration) Initialise() {
 		key := RandomString(16)
 		this.Get("general.secret_key").Set(key)
 	}
+	this.mu.Lock()
 	if len(this.Conn) == 0 {
 		this.Conn = []map[string]interface{}{}
 		shouldSave = true
 	}
+	this.mu.Unlock()
 
 	if shouldSave {
 		this.Save()
@@ -316,9 +334,19 @@ func (this *Configuration) Initialise() {
 	InitSecretDerivate(this.Get("general.secret_key").String())
 }
 
+// Save writes the whole configuration, values and connections, to the config file.
 func (this *Configuration) Save() {
-	// convert config data to an appropriate json struct
-	form := append(this.Form, Form{Title: "connections"})
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	this.save()
+}
+
+// save is Save for callers that already hold the lock (Set, Default), as the mutex is not
+// reentrant.
+func (this *Configuration) save() {
+	// convert config data to an appropriate json struct; the full slice expression makes
+	// append copy, so it never writes into spare capacity of this.Form
+	form := append(this.Form[:len(this.Form):len(this.Form)], Form{Title: "connections"})
 	v := Form{Form: form}.ToJSON(func(el FormElement) string {
 		a, e := json.Marshal(el.Value)
 		if e != nil {
@@ -363,7 +391,7 @@ func (this *Configuration) Export() interface{} {
 		DisplayHidden:           this.Get("general.display_hidden").Bool(),
 		Name:                    this.Get("general.name").String(),
 		UploadButton:            this.Get("general.upload_button").Bool(),
-		Connections:             this.Conn,
+		Connections:             this.Connections(),
 		SharedLinkDefaultAccess: this.Get("features.share.default_access").String(),
 		SharedLinkRedirect:      this.Get("features.share.redirect").String(),
 		Logout:                  this.Get("general.logout").String(),
@@ -411,7 +439,27 @@ func (this *Configuration) Export() interface{} {
 	}
 }
 
-func (this *Configuration) Get(key string) *Configuration {
+// Connections returns the configured backend connections. The slice is replaced, never
+// modified in place, when the configuration is reloaded, so the caller may range over it
+// without holding the lock.
+func (this *Configuration) Connections() []map[string]interface{} {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	return this.Conn
+}
+
+// lookup returns the element at key, a dot-separated path such as "auth.admin", creating it as
+// a hidden element when it does not exist yet, so Schema and Default can declare it. It
+// returns nil for an empty key or a key that names a form rather than an element.
+//
+// The caller must hold this.mu. Handles resolve their element again through lookup on every
+// call instead of keeping a pointer: appending a key can move its form's elements to a new
+// array, and a pointer kept from before would then write to a copy that Save never reads.
+func (this *Configuration) lookup(key string) *FormElement {
+	if key == "" {
+		return nil
+	}
+	appended := false
 	var traverse func(forms *[]Form, path []string) *FormElement
 	traverse = func(forms *[]Form, path []string) *FormElement {
 		if len(path) == 0 {
@@ -430,6 +478,7 @@ func (this *Configuration) Get(key string) *Configuration {
 					}
 					// 2) `formElement` does not exist, let's create it.
 					(*forms)[i].Elmnts = append(currentForm.Elmnts, FormElement{Name: path[1], Type: "hidden"})
+					appended = true
 					return &(*forms)[i].Elmnts[len(currentForm.Elmnts)]
 				} else {
 					// we are NOT on a leaf, let's continue our tree transversal
@@ -443,58 +492,112 @@ func (this *Configuration) Get(key string) *Configuration {
 	}
 
 	// increase speed (x4 with our bench) by using a cache
-	this.mu.Lock()
-	tmp := this.cache.Get(key)
-	if tmp == nil {
-		this.currentElement = traverse(&this.Form, strings.Split(key, "."))
-		this.cache.Set(key, this.currentElement)
-	} else {
-		this.currentElement = tmp.(*FormElement)
+	if tmp := this.cache.Get(key); tmp != nil {
+		return tmp.(*FormElement)
 	}
+	el := traverse(&this.Form, strings.Split(key, "."))
+	if appended {
+		// the new element can have moved its form's elements to a new array: the cached
+		// pointers to its siblings would then point at a stale copy
+		this.cache.Clear()
+	}
+	this.cache.Set(key, el)
+	return el
+}
+
+// Get returns a handle on the element at key, a dot-separated path such as "auth.admin".
+//
+// A key that does not exist yet is created as a hidden element, so Schema and Default can
+// declare it. An empty key returns a handle with no element. The handle belongs to the caller
+// alone and holds no state shared with other requests, so a concurrent Get of another key
+// cannot change what this caller reads: AdminOnly relies on that to read "auth.admin".
+func (this *Configuration) Get(key string) *ConfigElement {
+	this.mu.Lock()
+	this.lookup(key)
 	this.mu.Unlock()
-	return this
+	return &ConfigElement{root: this, key: key}
 }
 
-func (this *Configuration) Schema(fn func(*FormElement) *FormElement) *Configuration {
-	fn(this.currentElement)
-	this.cache.Clear()
-	return this
-}
-
-func (this *Configuration) Default(value interface{}) *Configuration {
-	if this.currentElement == nil {
+// Schema lets fn describe the element (type, default, description, options) and returns the
+// same handle.
+//
+// fn runs on a copy and without the lock, because many callbacks read other keys through
+// Config.Get, which takes the same non-reentrant mutex. The copy is written back under the
+// lock, to the element as it is then. When fn leaves Value untouched, the current Value is
+// kept, so a Set made while fn ran is not lost.
+func (this *ConfigElement) Schema(fn func(*FormElement) *FormElement) *ConfigElement {
+	this.root.mu.Lock()
+	el := this.root.lookup(this.key)
+	if el == nil {
+		this.root.mu.Unlock()
 		return this
 	}
+	tmp := *el
+	this.root.mu.Unlock()
 
-	this.mu.Lock()
-	if this.currentElement.Default == nil {
-		this.currentElement.Default = value
-		this.Save()
-	} else {
-		if this.currentElement.Default != value {
-			Log.Debug("Attempt to set multiple default config value => %+v", this.currentElement)
+	before := tmp.Value
+	fn(&tmp)
+
+	this.root.mu.Lock()
+	if el = this.root.lookup(this.key); el != nil {
+		current := el.Value
+		*el = tmp
+		if reflect.DeepEqual(tmp.Value, before) {
+			el.Value = current
 		}
 	}
-	this.mu.Unlock()
+	this.root.mu.Unlock()
+	this.root.cache.Clear()
 	return this
 }
 
-func (this *Configuration) Set(value interface{}) *Configuration {
-	this.mu.Lock()
-	if this.currentElement == nil {
+// Default sets the element's default value the first time it is called, and saves the config
+// file. Later calls with another value are ignored and logged at debug level.
+func (this *ConfigElement) Default(value interface{}) *ConfigElement {
+	this.root.mu.Lock()
+	defer this.root.mu.Unlock()
+	el := this.root.lookup(this.key)
+	if el == nil {
 		return this
 	}
-
-	this.cache.Clear()
-	if this.currentElement.Value != value {
-		this.currentElement.Value = value
-		this.Save()
+	if el.Default == nil {
+		el.Default = value
+		this.root.save()
+	} else if el.Default != value {
+		Log.Debug("Attempt to set multiple default config value => %+v", *el)
 	}
-	this.mu.Unlock()
 	return this
 }
 
-func (this *Configuration) String() string {
+// Set stores value and saves the config file when the value changed. It does nothing on a
+// handle with no element.
+func (this *ConfigElement) Set(value interface{}) *ConfigElement {
+	this.root.mu.Lock()
+	defer this.root.mu.Unlock()
+	el := this.root.lookup(this.key)
+	if el == nil {
+		return this
+	}
+	this.root.cache.Clear()
+	if el.Value != value {
+		el.Value = value
+		this.root.save()
+	}
+	return this
+}
+
+// setValue stores value in memory only, without saving: Load uses it to hydrate the tree
+// from the file it has just read.
+func (this *ConfigElement) setValue(value interface{}) {
+	this.root.mu.Lock()
+	defer this.root.mu.Unlock()
+	if el := this.root.lookup(this.key); el != nil {
+		el.Value = value
+	}
+}
+
+// String returns the value as a string, or "" when it is nil or not a string.
+func (this *ConfigElement) String() string {
 	val := this.Interface()
 	switch val.(type) {
 	case string:
@@ -505,7 +608,8 @@ func (this *Configuration) String() string {
 	return ""
 }
 
-func (this *Configuration) Int() int {
+// Int returns the value as an int, or 0 when it is nil or not a number.
+func (this *ConfigElement) Int() int {
 	val := this.Interface()
 	switch val.(type) {
 	case float64:
@@ -518,7 +622,8 @@ func (this *Configuration) Int() int {
 	return 0
 }
 
-func (this *Configuration) Bool() bool {
+// Bool returns the value as a bool, or false when it is nil or not a bool.
+func (this *ConfigElement) Bool() bool {
 	val := this.Interface()
 	switch val.(type) {
 	case bool:
@@ -527,19 +632,28 @@ func (this *Configuration) Bool() bool {
 	return false
 }
 
-func (this *Configuration) Interface() interface{} {
-	if this.currentElement == nil {
+// Interface returns the stored value, or the default when no value is stored, or nil on a
+// handle with no element. It reads under the lock so it never sees a half-written Set.
+func (this *ConfigElement) Interface() interface{} {
+	this.root.mu.Lock()
+	defer this.root.mu.Unlock()
+	el := this.root.lookup(this.key)
+	if el == nil {
 		return nil
 	}
-	val := this.currentElement.Value
-	if val == nil {
-		val = this.currentElement.Default
+	if el.Value != nil {
+		return el.Value
 	}
-	return val
+	return el.Default
 }
 
+// MarshalJSON renders the full private configuration, secrets included, for the admin
+// console. It holds the lock while it walks the tree, so a concurrent Get that adds a key
+// cannot change the tree under it.
 func (this *Configuration) MarshalJSON() ([]byte, error) {
-	form := this.Form
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	form := this.Form[:len(this.Form):len(this.Form)]
 	form = append(form, Form{
 		Title: "constant",
 		Elmnts: []FormElement{

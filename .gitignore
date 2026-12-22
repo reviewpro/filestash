@@ -17,6 +17,8 @@ package-lock.json
 .tern-port
 .tern-project.js
 *_test.go
+# our regression tests live next to the server code and are versioned
+!server/**/*_test.go
 cover.*
 www
 .gitignore

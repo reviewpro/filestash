@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/mickael-kerjean/filestash/server/common"
@@ -25,30 +26,62 @@ func LoggedInOnly(fn HandlerFunc) HandlerFunc {
 	})
 }
 
+// missingAdminPasswordWarnedAt holds the Unix time, in seconds, of the last warning about a
+// missing admin password; 0 when none was written.
+var missingAdminPasswordWarnedAt atomic.Int64
+
+// missingAdminPasswordWarnInterval is the shortest time between two such warnings. The admin
+// routes have no rate limiter, so without it every anonymous request would write one line.
+const missingAdminPasswordWarnInterval = 60 // seconds
+
+// shouldWarnMissingAdminPassword reports whether the missing admin password warning is due at
+// now: the first time, then at most once per missingAdminPasswordWarnInterval. Concurrent
+// callers get true for one of them only.
+func shouldWarnMissingAdminPassword(now time.Time) bool {
+	last := missingAdminPasswordWarnedAt.Load()
+	if last != 0 && now.Unix()-last < missingAdminPasswordWarnInterval {
+		return false
+	}
+	return missingAdminPasswordWarnedAt.CompareAndSwap(last, now.Unix())
+}
+
+// AdminOnly lets the request reach fn only with a valid admin token, from the
+// "Authorization: Bearer" header or the admin cookie. Every other request gets 403.
+//
+// It fails closed: when no admin password is configured (auth.admin is empty) it refuses
+// every request instead of opening the admin API, so a missing or misread password can never
+// grant admin access. A new installation therefore puts the bcrypt hash of the admin
+// password in the ADMIN_PASSWORD environment variable, which Configuration.Initialise stores
+// as auth.admin at start-up (AdminSessionAuthenticate compares the password with that hash).
 func AdminOnly(fn HandlerFunc) HandlerFunc {
 	return HandlerFunc(func(ctx *App, res http.ResponseWriter, req *http.Request) {
-		if admin := Config.Get("auth.admin").String(); admin != "" {
-			authStr := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
-			if authStr == "" {
-				c, err := req.Cookie(COOKIE_NAME_ADMIN)
-				if err != nil {
-					SendErrorResult(res, ErrPermissionDenied)
-					return
-				}
-				authStr = c.Value
+		if admin := Config.Get("auth.admin").String(); admin == "" {
+			if shouldWarnMissingAdminPassword(time.Now()) {
+				Log.Warning("[admin] request refused: no admin password is configured, set ADMIN_PASSWORD to its bcrypt hash")
 			}
-			str, err := DecryptString(SECRET_KEY_DERIVATE_FOR_ADMIN, authStr)
+			SendErrorResult(res, ErrPermissionDenied)
+			return
+		}
+		authStr := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		if authStr == "" {
+			c, err := req.Cookie(COOKIE_NAME_ADMIN)
 			if err != nil {
 				SendErrorResult(res, ErrPermissionDenied)
 				return
 			}
-			token := AdminToken{}
-			json.Unmarshal([]byte(str), &token)
+			authStr = c.Value
+		}
+		str, err := DecryptString(SECRET_KEY_DERIVATE_FOR_ADMIN, authStr)
+		if err != nil {
+			SendErrorResult(res, ErrPermissionDenied)
+			return
+		}
+		token := AdminToken{}
+		json.Unmarshal([]byte(str), &token)
 
-			if token.IsValid() == false || token.IsAdmin() == false {
-				SendErrorResult(res, ErrPermissionDenied)
-				return
-			}
+		if token.IsValid() == false || token.IsAdmin() == false {
+			SendErrorResult(res, ErrPermissionDenied)
+			return
 		}
 		fn(ctx, res, req)
 	})
