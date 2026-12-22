@@ -15,6 +15,7 @@ RUN apt-get update > /dev/null && \
     rm -f test_file_security.go && \
     make init && \
     make build && \
+    make test && \
     mkdir -p ./dist/data/state/config/ && \
     cp config/config.json ./dist/data/state/config/config.json
 

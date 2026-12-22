@@ -33,11 +33,12 @@ type Configuration struct {
 // ConfigElement is a handle on one key of a Configuration, returned by Configuration.Get.
 //
 // Each Get returns its own handle, so the element a caller reads is always the one it asked
-// for. A handle on an empty key has no element: it reads as nil (String "", Int 0, Bool false)
-// and ignores Schema, Default and Set.
+// for. It keeps the key, not a pointer to the element, and resolves the element under the lock
+// on each call, so it stays valid when other keys are added. A handle on an empty key has no
+// element: it reads as nil (String "", Int 0, Bool false) and ignores Schema, Default and Set.
 type ConfigElement struct {
 	root *Configuration
-	el   *FormElement
+	key  string
 }
 
 type Form struct {
@@ -447,14 +448,17 @@ func (this *Configuration) Connections() []map[string]interface{} {
 	return this.Conn
 }
 
-// Get returns a handle on the element at key, a dot-separated path such as "auth.admin".
+// lookup returns the element at key, a dot-separated path such as "auth.admin", creating it as
+// a hidden element when it does not exist yet, so Schema and Default can declare it. It
+// returns nil for an empty key or a key that names a form rather than an element.
 //
-// A key that does not exist yet is created as a hidden element, so Schema and Default can
-// declare it. An empty key returns a handle with no element. The handle belongs to the caller
-// alone: the earlier version kept the selected element in a field shared by every request,
-// so a concurrent Get of another key could change what this caller read, which let an
-// anonymous request see an empty "auth.admin" and pass AdminOnly.
-func (this *Configuration) Get(key string) *ConfigElement {
+// The caller must hold this.mu. Handles resolve their element again through lookup on every
+// call instead of keeping a pointer: appending a key can move its form's elements to a new
+// array, and a pointer kept from before would then write to a copy that Save never reads.
+func (this *Configuration) lookup(key string) *FormElement {
+	if key == "" {
+		return nil
+	}
 	appended := false
 	var traverse func(forms *[]Form, path []string) *FormElement
 	traverse = func(forms *[]Form, path []string) *FormElement {
@@ -488,21 +492,31 @@ func (this *Configuration) Get(key string) *ConfigElement {
 	}
 
 	// increase speed (x4 with our bench) by using a cache
-	var el *FormElement
-	this.mu.Lock()
 	if tmp := this.cache.Get(key); tmp != nil {
-		el = tmp.(*FormElement)
-	} else {
-		el = traverse(&this.Form, strings.Split(key, "."))
-		if appended {
-			// a new element was appended, which can move its form's elements to a new
-			// array: the cached pointers to its siblings would then point at a stale copy
-			this.cache.Clear()
-		}
-		this.cache.Set(key, el)
+		return tmp.(*FormElement)
 	}
+	el := traverse(&this.Form, strings.Split(key, "."))
+	if appended {
+		// the new element can have moved its form's elements to a new array: the cached
+		// pointers to its siblings would then point at a stale copy
+		this.cache.Clear()
+	}
+	this.cache.Set(key, el)
+	return el
+}
+
+// Get returns a handle on the element at key, a dot-separated path such as "auth.admin".
+//
+// A key that does not exist yet is created as a hidden element, so Schema and Default can
+// declare it. An empty key returns a handle with no element. The handle belongs to the caller
+// alone: the earlier version kept the selected element in a field shared by every request,
+// so a concurrent Get of another key could change what this caller read, which let an
+// anonymous request see an empty "auth.admin" and pass AdminOnly.
+func (this *Configuration) Get(key string) *ConfigElement {
+	this.mu.Lock()
+	this.lookup(key)
 	this.mu.Unlock()
-	return &ConfigElement{root: this, el: el}
+	return &ConfigElement{root: this, key: key}
 }
 
 // Schema lets fn describe the element (type, default, description, options) and returns the
@@ -510,24 +524,28 @@ func (this *Configuration) Get(key string) *ConfigElement {
 //
 // fn runs on a copy and without the lock, because many callbacks read other keys through
 // Config.Get, which takes the same non-reentrant mutex. The copy is written back under the
-// lock. When fn leaves Value untouched, the current Value is kept, so a Set made while fn
-// ran is not lost.
+// lock, to the element as it is then. When fn leaves Value untouched, the current Value is
+// kept, so a Set made while fn ran is not lost.
 func (this *ConfigElement) Schema(fn func(*FormElement) *FormElement) *ConfigElement {
-	if this.el == nil {
+	this.root.mu.Lock()
+	el := this.root.lookup(this.key)
+	if el == nil {
+		this.root.mu.Unlock()
 		return this
 	}
-	this.root.mu.Lock()
-	tmp := *this.el
+	tmp := *el
 	this.root.mu.Unlock()
 
 	before := tmp.Value
 	fn(&tmp)
 
 	this.root.mu.Lock()
-	current := this.el.Value
-	*this.el = tmp
-	if reflect.DeepEqual(tmp.Value, before) {
-		this.el.Value = current
+	if el = this.root.lookup(this.key); el != nil {
+		current := el.Value
+		*el = tmp
+		if reflect.DeepEqual(tmp.Value, before) {
+			el.Value = current
+		}
 	}
 	this.root.mu.Unlock()
 	this.root.cache.Clear()
@@ -537,16 +555,17 @@ func (this *ConfigElement) Schema(fn func(*FormElement) *FormElement) *ConfigEle
 // Default sets the element's default value the first time it is called, and saves the config
 // file. Later calls with another value are ignored and logged at debug level.
 func (this *ConfigElement) Default(value interface{}) *ConfigElement {
-	if this.el == nil {
-		return this
-	}
 	this.root.mu.Lock()
 	defer this.root.mu.Unlock()
-	if this.el.Default == nil {
-		this.el.Default = value
+	el := this.root.lookup(this.key)
+	if el == nil {
+		return this
+	}
+	if el.Default == nil {
+		el.Default = value
 		this.root.save()
-	} else if this.el.Default != value {
-		Log.Debug("Attempt to set multiple default config value => %+v", *this.el)
+	} else if el.Default != value {
+		Log.Debug("Attempt to set multiple default config value => %+v", *el)
 	}
 	return this
 }
@@ -554,14 +573,15 @@ func (this *ConfigElement) Default(value interface{}) *ConfigElement {
 // Set stores value and saves the config file when the value changed. It does nothing on a
 // handle with no element.
 func (this *ConfigElement) Set(value interface{}) *ConfigElement {
-	if this.el == nil {
-		return this
-	}
 	this.root.mu.Lock()
 	defer this.root.mu.Unlock()
+	el := this.root.lookup(this.key)
+	if el == nil {
+		return this
+	}
 	this.root.cache.Clear()
-	if this.el.Value != value {
-		this.el.Value = value
+	if el.Value != value {
+		el.Value = value
 		this.root.save()
 	}
 	return this
@@ -570,12 +590,11 @@ func (this *ConfigElement) Set(value interface{}) *ConfigElement {
 // setValue stores value in memory only, without saving: Load uses it to hydrate the tree
 // from the file it has just read.
 func (this *ConfigElement) setValue(value interface{}) {
-	if this.el == nil {
-		return
-	}
 	this.root.mu.Lock()
-	this.el.Value = value
-	this.root.mu.Unlock()
+	defer this.root.mu.Unlock()
+	if el := this.root.lookup(this.key); el != nil {
+		el.Value = value
+	}
 }
 
 // String returns the value as a string, or "" when it is nil or not a string.
@@ -617,15 +636,16 @@ func (this *ConfigElement) Bool() bool {
 // Interface returns the stored value, or the default when no value is stored, or nil on a
 // handle with no element. It reads under the lock so it never sees a half-written Set.
 func (this *ConfigElement) Interface() interface{} {
-	if this.el == nil {
-		return nil
-	}
 	this.root.mu.Lock()
 	defer this.root.mu.Unlock()
-	if this.el.Value != nil {
-		return this.el.Value
+	el := this.root.lookup(this.key)
+	if el == nil {
+		return nil
 	}
-	return this.el.Default
+	if el.Value != nil {
+		return el.Value
+	}
+	return el.Default
 }
 
 // MarshalJSON renders the full private configuration, secrets included, for the admin

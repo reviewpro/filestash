@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	. "github.com/mickael-kerjean/filestash/server/common"
 )
@@ -12,20 +13,34 @@ import (
 // setAdminPassword stores the admin password hash in the form tree without Set, so the test
 // writes nothing to the config file on disk.
 func setAdminPassword(t *testing.T, hash string) {
-t.Helper()
-for i := range Config.Form {
-if Config.Form[i].Title != "auth" {
-continue
+	t.Helper()
+	for i := range Config.Form {
+		if Config.Form[i].Title != "auth" {
+			continue
+		}
+		for j := range Config.Form[i].Elmnts {
+			if Config.Form[i].Elmnts[j].Name == "admin" {
+				Config.Form[i].Elmnts[j].Value = hash
+				return
+			}
+		}
+	}
+	t.Fatal("config key auth.admin not found")
 }
-for j := range Config.Form[i].Elmnts {
-if Config.Form[i].Elmnts[j].Name == "admin" {
-Config.Form[i].Elmnts[j].Value = hash
-return
+func TestMissingAdminPasswordWarningIsRateLimited(t *testing.T) {
+	missingAdminPasswordWarnedAt.Store(0)
+	t0 := time.Unix(1700000000, 0)
+	if !shouldWarnMissingAdminPassword(t0) {
+		t.Fatal("first warning not written")
+	}
+	if shouldWarnMissingAdminPassword(t0.Add(59 * time.Second)) {
+		t.Fatal("second warning written within the interval")
+	}
+	if !shouldWarnMissingAdminPassword(t0.Add(61 * time.Second)) {
+		t.Fatal("warning not written again after the interval")
+	}
 }
-}
-}
-t.Fatal("config key auth.admin not found")
-}
+
 func callAdminOnly(t *testing.T, req *http.Request) (called bool, status int) {
 	t.Helper()
 	rec := httptest.NewRecorder()

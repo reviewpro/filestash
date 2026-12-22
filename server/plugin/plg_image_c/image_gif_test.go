@@ -58,6 +58,36 @@ func TestGifThumbnailOfFrameSmallerThanScreenDoesNotCrash(t *testing.T) {
 	}
 }
 
+// webpSize returns the canvas size of a WebP file (VP8X, VP8 or VP8L), or 0, 0 when b is not
+// a WebP file it can read.
+func webpSize(b []byte) (int, int) {
+	if !isWebp(b) || len(b) < 30 {
+		return 0, 0
+	}
+	switch string(b[12:16]) {
+	case "VP8X":
+		w := 1 + (int(b[24]) | int(b[25])<<8 | int(b[26])<<16)
+		h := 1 + (int(b[27]) | int(b[28])<<8 | int(b[29])<<16)
+		return w, h
+	case "VP8 ":
+		return int(b[26]) | int(b[27]&0x3f)<<8, int(b[28]) | int(b[29]&0x3f)<<8
+	case "VP8L":
+		bits := uint32(b[21]) | uint32(b[22])<<8 | uint32(b[23])<<16 | uint32(b[24])<<24
+		return int(bits&0x3fff) + 1, int(bits>>14&0x3fff) + 1
+	}
+	return 0, 0
+}
+
+// Regression test: the scale came from the width only, so a tall narrow screen was not
+// downscaled and the thumbnail buffer was as large as the canvas.
+func TestGifThumbnailOfTallNarrowScreenIsDownscaled(t *testing.T) {
+	out := thumbnail(t, encodeGif(t, 1, 1, 300, 65535))
+	w, h := webpSize(out)
+	if w == 0 || w > 300 || h > 300 {
+		t.Fatalf("thumbnail is %dx%d, want both sides at most 300", w, h)
+	}
+}
+
 func TestGifThumbnailOfOversizedScreenIsRefused(t *testing.T) {
 	if out := thumbnail(t, encodeGif(t, 1, 1, 65535, 65535)); len(out) != 0 {
 		t.Fatalf("expected no thumbnail for a 65535x65535 screen, got %d bytes", len(out))

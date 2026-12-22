@@ -111,6 +111,36 @@ func TestConfigWriteAfterNewKeyInSameFormReachesTheTree(t *testing.T) {
 	}
 }
 
+// Regression test: a handle kept a pointer into its form's elements, so after another Get
+// appended a key to the same form, a write through the handle went to a stale copy.
+func TestConfigHandleHeldAcrossNewKeyInSameForm(t *testing.T) {
+	c := NewConfiguration()
+	h := c.Get("general.name")
+	_ = c.Get("general.another_new_key").String()
+	h.setValue("renamed")
+
+	if got := formValue(t, &c, "general", "name"); got != "renamed" {
+		t.Fatalf("general.name in the tree = %v, want renamed: the write went to a stale copy", got)
+	}
+}
+
+// Regression test: a Schema callback that declares a new key in the same form moved the
+// elements while the callback ran, and the element written back was the stale copy.
+func TestConfigSchemaCallbackAddingKeyInSameForm(t *testing.T) {
+	c := NewConfiguration()
+	c.Get("general.declared_key").Schema(func(f *FormElement) *FormElement {
+		for i := 0; i < 64; i++ { // enough new keys to outgrow the form's spare capacity
+			_ = c.Get("general.other_new_key_" + string(rune('a'+i%26)) + string(rune('a'+i/26))).String()
+		}
+		f.Type = "text"
+		f.Default = "declared"
+		return f
+	})
+	if got := c.Get("general.declared_key").String(); got != "declared" {
+		t.Fatalf("general.declared_key = %q, want the default declared by Schema", got)
+	}
+}
+
 // Regression test: MarshalJSON (the private config sent to the admin) walked the form tree
 // without the lock while Get could append a new key to it.
 func TestConfigMarshalJSONWhileKeysAreAdded(t *testing.T) {

@@ -7,8 +7,10 @@
 #include "utils.h"
 #include "image_gif_vendor.h"
 
-// Largest logical screen, in pixels, the thumbnailer decodes: 25 million pixels is a 100 MB
-// RGBA canvas. Larger screens are refused rather than allocated.
+// Largest logical screen, and first frame, in pixels, the thumbnailer decodes: 25 million
+// pixels is a 100 MB RGBA canvas, next to a raster of up to 25 MB for the frame. The thumbnail
+// buffer stays small, as both its sides are at most the target size. Larger screens and
+// frames are refused rather than allocated.
 #define GIF_MAX_PIXELS ((size_t)25000000)
 
 int DGifSlurp2(GifFileType *GifFile);
@@ -45,7 +47,11 @@ int gif_to_webp(int inputDesc, int outputDesc, int targetSize) {
     status = 1;
     goto CLEANUP_AND_ABORT_A;
   }
-  int scale_factor = (width > targetSize) ? width / targetSize : 1;
+  // Scale on the longer side, rounded up, so both sides of the thumbnail fit in targetSize:
+  // scaling on the width alone left a tall narrow screen (300x65535) at full size, and the
+  // scaled buffer then doubled the memory of the canvas.
+  int longest = (width > height) ? width : height;
+  int scale_factor = (targetSize > 0 && longest > targetSize) ? (longest + targetSize - 1) / targetSize : 1;
   int thumb_width = width / scale_factor;
   int thumb_height = height / scale_factor;
   if (thumb_width < 1) thumb_width = 1;
