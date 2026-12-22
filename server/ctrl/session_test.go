@@ -136,6 +136,53 @@ func TestSessionAuthenticateAcceptsHostFixedByTheAdministrator(t *testing.T) {
 	}
 }
 
+// Regression test: one connection with a fixed hostname made any posted host acceptable, and
+// a second connection without a hostname then let model.NewBackend accept it.
+func TestSessionAuthenticateRefusesOtherHostNextToAFixedOne(t *testing.T) {
+	Config = NewConfiguration()
+	registerFakeBackends()
+	t.Setenv(sftpAllowedHostsEnv, "")
+	Config.Conn = []map[string]interface{}{
+		{"label": "SFTP", "type": "sftp", "hostname": "sftp.example"},
+		{"label": "Other", "type": "sftp"},
+	}
+	rec := postSession(t, map[string]interface{}{
+		"type": "sftp", "hostname": "attacker.invalid", "username": "u", "password": "p",
+	})
+	if !isNotAllowed(rec) {
+		t.Fatalf("response = %d %s, want 403 Not Allowed", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSessionAuthenticateChecksThePortOfAFixedHost(t *testing.T) {
+	Config = NewConfiguration()
+	registerFakeBackends()
+	t.Setenv(sftpAllowedHostsEnv, "")
+	cases := []struct {
+		connPort interface{}
+		posted   string
+		want     bool
+	}{
+		{nil, "", true},
+		{nil, "22", true},
+		{nil, "2222", false},
+		{float64(2022), "2022", true},
+		{"2022", "2022", true},
+		{float64(2022), "22", false},
+	}
+	for _, c := range cases {
+		conn := map[string]interface{}{"label": "SFTP", "type": "sftp", "hostname": "SFTP.example"}
+		if c.connPort != nil {
+			conn["port"] = c.connPort
+		}
+		Config.Conn = []map[string]interface{}{conn}
+		got := clientDestinationAllowed(map[string]string{"type": "sftp", "hostname": "sftp.example", "port": c.posted})
+		if got != c.want {
+			t.Errorf("connection port %v, posted %q: allowed = %v, want %v", c.connPort, c.posted, got, c.want)
+		}
+	}
+}
+
 func TestSessionAuthenticateAcceptsSftpWhenTheDestinationIsPinned(t *testing.T) {
 	Config = NewConfiguration()
 	registerFakeBackends()

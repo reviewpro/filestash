@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,9 +45,8 @@ func SessionGet(ctx *App, res http.ResponseWriter, req *http.Request) {
 	r.IsAuth = true
 	r.Home = NewString(home)
 	r.Backend = backendID(ctx.Session)
-	// The session token is not returned: it only served Chromecast, which passed it in a URL
-	// the server no longer reads, and page script has no other use for it (requests carry
-	// the session cookie).
+	// The session token is not returned: page script has no use for it, as requests carry
+	// the session cookie, and the server does not read tokens from a URL.
 	SendSuccessResult(res, r)
 }
 
@@ -79,26 +79,65 @@ func middlewareBackendTypes() map[string]bool {
 	return types
 }
 
+// connectionPort returns the port of a configured connection as a string ("" when unset); a
+// port saved as a JSON number is formatted without decimals.
+func connectionPort(v interface{}) string {
+	switch p := v.(type) {
+	case string:
+		return strings.TrimSpace(p)
+	case float64:
+		return strconv.FormatInt(int64(p), 10)
+	case int:
+		return strconv.Itoa(p)
+	}
+	return ""
+}
+
+// defaultPort returns port, or the default port of the backend kind when port is empty: "22"
+// for sftp, "" for the others.
+func defaultPort(kind string, port string) string {
+	if port = strings.TrimSpace(port); port == "" && kind == "sftp" {
+		return "22"
+	}
+	return port
+}
+
 // clientDestinationAllowed reports whether a session posted by the client may connect where
 // it says. A destination chosen by the client is accepted only when the administrator fixed
-// it: a connection of the same type sets "hostname" (model.NewBackend then refuses any other
-// host), or, for sftp, SFTP_ALLOWED_HOSTS pins the destinations (Sftp.Init then refuses any
-// other host). An sftp session is always checked, as an empty hostname still makes the server
+// it:
+//   - a connection of the same type sets "hostname", and the posted hostname equals it (case
+//     insensitive) and the posted port equals the connection's port, or the default port of
+//     the type when the connection sets none;
+//   - or, for sftp, SFTP_ALLOWED_HOSTS is set, in which case Sftp.Init accepts only the hosts
+//     and ports it lists.
+//
+// A connection without a hostname never allows a destination, even next to one that has a
+// hostname. An sftp session is always checked, as an empty hostname still makes the server
 // dial a port the client chose. Other sessions without a hostname (URL or local backends) are
 // left to model.NewBackend.
 func clientDestinationAllowed(session map[string]string) bool {
-	if session["hostname"] == "" && session["type"] != "sftp" {
+	kind := session["type"]
+	if session["hostname"] == "" && kind != "sftp" {
 		return true
 	}
+	if kind == "sftp" && strings.TrimSpace(os.Getenv(sftpAllowedHostsEnv)) != "" {
+		return true
+	}
+	postedHost := strings.ToLower(strings.TrimSpace(session["hostname"]))
+	postedPort := defaultPort(kind, session["port"])
 	for _, conn := range Config.Connections() {
-		if kind, _ := conn["type"].(string); kind != session["type"] {
+		if connKind, _ := conn["type"].(string); connKind != kind {
 			continue
 		}
-		if host, _ := conn["hostname"].(string); strings.TrimSpace(host) != "" {
+		host, _ := conn["hostname"].(string)
+		if host = strings.ToLower(strings.TrimSpace(host)); host == "" || host != postedHost {
+			continue
+		}
+		if defaultPort(kind, connectionPort(conn["port"])) == postedPort {
 			return true
 		}
 	}
-	return session["type"] == "sftp" && strings.TrimSpace(os.Getenv(sftpAllowedHostsEnv)) != ""
+	return false
 }
 
 // SessionAuthenticate opens a session from connection parameters posted by the client
