@@ -431,7 +431,10 @@ func (this *Configuration) Export() interface{} {
 			return scheme + host
 		}(),
 		Version:          BUILD_REF,
-		EnableChromecast: this.Get("features.protection.enable_chromecast").Bool(),
+		// Chromecast stays hidden whatever features.protection.enable_chromecast says, including
+		// a value saved before it defaulted to false: casting authenticated with the session
+		// token in the URL, which the server no longer accepts or hands to page script.
+		EnableChromecast: false,
 		EnableShare:      this.Get("features.share.enable").Bool(),
 		EnableTags: func() bool {
 			return Hooks.Get.Metadata() != nil

@@ -46,6 +46,9 @@ type Sftp struct {
 
 func init() {
 	Backend.Register("sftp", Sftp{})
+	if strings.TrimSpace(os.Getenv(allowedTargetsEnv)) == "" {
+		Log.Warning("plg_backend_sftp: %s is not set, SFTP sessions may connect to any host the attribute mapping produces; direct logins (POST /api/session) are refused unless a connection fixes the hostname", allowedTargetsEnv)
+	}
 
 	SftpCache = NewAppCache(1, 1)
 	SftpCache.OnEvict(func(key string, value interface{}) {
@@ -100,7 +103,7 @@ func isAllowedTarget(hostname string, port string) bool {
 func (s Sftp) Init(params map[string]string, app *App) (IBackend, error) {
 	Log.Info("plg_backend_sftp::Init")
 	if !isAllowedTarget(params["hostname"], params["port"]) {
-		Log.Warning("plg_backend_sftp::Init refused destination %s:%s, not in %s", params["hostname"], params["port"], allowedTargetsEnv)
+		Log.Warning("plg_backend_sftp::Init refused destination %q:%q, not in %s", params["hostname"], params["port"], allowedTargetsEnv)
 		return nil, ErrNotAllowed
 	}
 	Log.Info("publicIp: %s", app.Session["public_ip"])
