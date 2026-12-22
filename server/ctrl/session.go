@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,13 +45,123 @@ func SessionGet(ctx *App, res http.ResponseWriter, req *http.Request) {
 	r.IsAuth = true
 	r.Home = NewString(home)
 	r.Backend = backendID(ctx.Session)
-	if ctx.Share.Id == "" && Config.Get("features.protection.enable_chromecast").Bool() {
-		r.Authorization = ctx.Authorization
-	}
+	// The session token is not returned: page script has no use for it, as requests carry
+	// the session cookie, and the server does not read tokens from a URL.
 	SendSuccessResult(res, r)
 }
 
+// sftpAllowedHostsEnv is the variable that pins the SFTP destinations in plg_backend_sftp
+// (Sftp.Init refuses any other host when it is set).
+const sftpAllowedHostsEnv = "SFTP_ALLOWED_HOSTS"
+
+// middlewareBackendTypes returns the backend types of the connections the authentication
+// middleware opens: the connections whose label is listed in
+// middleware.attribute_mapping.related_backend (comma-separated). It returns an empty set when
+// no middleware is configured (middleware.identity_provider.type is empty) or it lists none.
+func middlewareBackendTypes() map[string]bool {
+	types := map[string]bool{}
+	if Config.Get("middleware.identity_provider.type").String() == "" {
+		return types
+	}
+	labels := map[string]bool{}
+	for _, label := range strings.Split(Config.Get("middleware.attribute_mapping.related_backend").String(), ",") {
+		if label = strings.TrimSpace(label); label != "" {
+			labels[label] = true
+		}
+	}
+	for _, conn := range Config.Connections() {
+		label, _ := conn["label"].(string)
+		kind, _ := conn["type"].(string)
+		if labels[label] && kind != "" {
+			types[kind] = true
+		}
+	}
+	return types
+}
+
+// connectionPort returns the port of a configured connection as a string ("" when unset); a
+// port saved as a JSON number is formatted without decimals.
+func connectionPort(v interface{}) string {
+	switch p := v.(type) {
+	case string:
+		return strings.TrimSpace(p)
+	case float64:
+		return strconv.FormatInt(int64(p), 10)
+	case int:
+		return strconv.Itoa(p)
+	}
+	return ""
+}
+
+// defaultPort returns port, or the default port of the backend kind when port is empty: "22"
+// for sftp, "" for the others.
+func defaultPort(kind string, port string) string {
+	if port = strings.TrimSpace(port); port == "" && kind == "sftp" {
+		return "22"
+	}
+	return port
+}
+
+// clientDestinationAllowed reports whether a session posted by the client may connect where
+// it says. A destination chosen by the client is accepted only when the administrator fixed
+// it:
+//   - a connection of the same type sets "hostname", and the posted hostname equals it (case
+//     insensitive) and the posted port equals the connection's port, or the default port of
+//     the type when the connection sets none;
+//   - or, for sftp, SFTP_ALLOWED_HOSTS is set, in which case Sftp.Init accepts only the hosts
+//     and ports it lists.
+//
+// A connection without a hostname never allows a destination, even next to one that has a
+// hostname. An sftp session is always checked, as an empty hostname still makes the server
+// dial a port the client chose. Other sessions without a hostname (URL or local backends) are
+// left to model.NewBackend.
+func clientDestinationAllowed(session map[string]string) bool {
+	kind := session["type"]
+	if session["hostname"] == "" && kind != "sftp" {
+		return true
+	}
+	if kind == "sftp" && strings.TrimSpace(os.Getenv(sftpAllowedHostsEnv)) != "" {
+		return true
+	}
+	postedHost := strings.ToLower(strings.TrimSpace(session["hostname"]))
+	postedPort := defaultPort(kind, session["port"])
+	for _, conn := range Config.Connections() {
+		if connKind, _ := conn["type"].(string); connKind != kind {
+			continue
+		}
+		host, _ := conn["hostname"].(string)
+		if host = strings.ToLower(strings.TrimSpace(host)); host == "" || host != postedHost {
+			continue
+		}
+		if defaultPort(kind, connectionPort(conn["port"])) == postedPort {
+			return true
+		}
+	}
+	return false
+}
+
+// SessionAuthenticate opens a session from connection parameters posted by the client
+// (POST /api/session): backend type, host, port, user name, password.
+//
+// It refuses with 403, before any connection is made:
+//   - a backend type that the authentication middleware opens (middlewareBackendTypes): those
+//     sessions open only through SessionAuthMiddleware, which builds the connection from the
+//     administrator's attribute mapping and runs the checks that depend on it, such as the
+//     SFTP IP allow-list. Other configured connections keep this login form;
+//   - a destination the administrator did not fix (clientDestinationAllowed), so an anonymous
+//     caller cannot make the server connect to a host and port of their choice.
 func SessionAuthenticate(ctx *App, res http.ResponseWriter, req *http.Request) {
+	posted := model.MapStringInterfaceToMapStringString(ctx.Body)
+	if middlewareBackendTypes()[posted["type"]] {
+		Log.Info("[auth] action=authenticate refused: type %q opens through the authentication middleware only ip=%s", posted["type"], ip(req))
+		SendErrorResult(res, ErrNotAllowed)
+		return
+	}
+	if !clientDestinationAllowed(posted) {
+		Log.Info("[auth] action=authenticate refused: destination of type %q is not fixed by the administrator ip=%s", posted["type"], ip(req))
+		SendErrorResult(res, ErrNotAllowed)
+		return
+	}
 	ctx.Body["timestamp"] = time.Now().Format(time.RFC3339)
 	session := model.MapStringInterfaceToMapStringString(ctx.Body)
 	session["path"] = EnforceDirectory(session["path"])

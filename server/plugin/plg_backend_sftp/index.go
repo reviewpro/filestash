@@ -46,6 +46,9 @@ type Sftp struct {
 
 func init() {
 	Backend.Register("sftp", Sftp{})
+	if strings.TrimSpace(os.Getenv(allowedTargetsEnv)) == "" {
+		Log.Warning("plg_backend_sftp: %s is not set, SFTP sessions may connect to any host the attribute mapping produces; direct logins (POST /api/session) are refused unless a connection fixes the hostname", allowedTargetsEnv)
+	}
 
 	SftpCache = NewAppCache(1, 1)
 	SftpCache.OnEvict(func(key string, value interface{}) {
@@ -64,8 +67,45 @@ func init() {
 	})
 }
 
+// allowedTargetsEnv names the environment variable that pins the SFTP servers the portal may
+// connect to: a comma-separated list of host or host:port (port 22 when omitted). When it is
+// set, Init refuses any other destination, whatever the session parameters say, so neither a
+// client nor a misconfigured attribute mapping can turn the portal into a relay towards
+// another host. When it is unset or empty, every destination is allowed, as before.
+const allowedTargetsEnv = "SFTP_ALLOWED_HOSTS"
+
+// isAllowedTarget reports whether hostname:port (port "" meaning 22) is allowed by
+// allowedTargetsEnv. Host names compare case-insensitively.
+func isAllowedTarget(hostname string, port string) bool {
+	list := strings.TrimSpace(os.Getenv(allowedTargetsEnv))
+	if list == "" {
+		return true
+	}
+	if port == "" {
+		port = "22"
+	}
+	target := strings.ToLower(strings.TrimSpace(hostname)) + ":" + strings.TrimSpace(port)
+	for _, entry := range strings.Split(list, ",") {
+		entry = strings.ToLower(strings.TrimSpace(entry))
+		if entry == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(entry); err != nil {
+			entry = entry + ":22"
+		}
+		if entry == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (s Sftp) Init(params map[string]string, app *App) (IBackend, error) {
 	Log.Info("plg_backend_sftp::Init")
+	if !isAllowedTarget(params["hostname"], params["port"]) {
+		Log.Warning("plg_backend_sftp::Init refused destination %q:%q, not in %s", params["hostname"], params["port"], allowedTargetsEnv)
+		return nil, ErrNotAllowed
+	}
 	Log.Info("publicIp: %s", app.Session["public_ip"])
 
 	if app.Session["public_ip"] != "" {

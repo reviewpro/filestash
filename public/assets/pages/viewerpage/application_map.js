@@ -1,6 +1,7 @@
 import { createElement, nop } from "../../lib/skeleton/index.js";
 import rxjs, { effect } from "../../lib/rx.js";
 import { qs, safe } from "../../lib/dom.js";
+import { sanitizeHTML, textNode } from "../../lib/sanitize_html.js";
 import ajax from "../../lib/ajax.js";
 import { load as loadPlugin } from "../../model/plugin.js";
 import { loadCSS, loadJS } from "../../helpers/loader.js";
@@ -12,6 +13,19 @@ import { renderMenubar, buttonDownload } from "./component_menubar.js";
 
 class IMap {
     toGeoJSON() { throw new Error("NOT_IMPLEMENTED"); }
+}
+
+/**
+ * Wraps a popup string from the user's file in an element, so Leaflet shows it as text
+ * rather than parsing it as HTML.
+ *
+ * @param {string} str - popup text; null and undefined show an empty popup
+ * @returns {HTMLElement}
+ */
+function textPopup(str) {
+    const $label = window.L.DomUtil.create("div", "");
+    $label.appendChild(textNode(str));
+    return $label;
 }
 
 export default async function(render, { mime, getDownloadUrl = nop, getFilename = nop, acl$ = rxjs.EMPTY }) {
@@ -64,7 +78,16 @@ export async function init($root) {
     ]);
 }
 
-function loadGeoJSON(map, content) {
+/**
+ * Draws a GeoJSON document on a Leaflet map: one layer per `properties.group`, with the
+ * popups described by `properties.name` and `properties["popup::type"|"popup::content"]`.
+ * Every string from the document is shown as text, or sanitized when the popup type is
+ * "html", because the document is a user's file. Exported for the tests.
+ *
+ * @param {object} map - Leaflet map
+ * @param {object} content - GeoJSON document; at most 10000 features are drawn
+ */
+export function loadGeoJSON(map, content) {
     const overlay = { global: window.L.layerGroup([]) };
     let n = 0;
     const geojson = window.L.geoJSON(content, {
@@ -89,16 +112,18 @@ function loadGeoJSON(map, content) {
             if (n > 10000) return;
             const { group = "global", ...props } = feature.properties || {};
             const featureObject = (function() {
-                if (props["name"]) shape = shape.bindPopup(props["name"]);
+                // The popup strings come from the user's file: Leaflet inserts a string popup as
+                // HTML, so text is passed as a text node and "html" popups go through
+                // sanitizeHTML instead of innerHTML.
+                if (props["name"]) shape = shape.bindPopup(textPopup(props["name"]));
                 switch (props["popup::type"]) {
                 case "text":
-                    shape = shape.bindPopup(props["popup::content"]);
+                    shape = shape.bindPopup(textPopup(props["popup::content"]));
                     break;
                 case "html":
                     shape = shape.bindPopup((function() {
                         const $richLabel = window.L.DomUtil.create("div", "");
-                        $richLabel.innerHTML = props["popup::content"];
-                        if ($richLabel.querySelector("script")) $richLabel.innerHTML = `__BLOCKED_CONTENT__`;
+                        $richLabel.appendChild(sanitizeHTML(props["popup::content"]));
                         return $richLabel;
                     })(), {
                         className: "leaflet-measure-resultpopup",
@@ -130,5 +155,9 @@ function loadGeoJSON(map, content) {
     // display everything
     Object.keys(overlay).forEach((key) => overlay[key].addTo(map));
     delete overlay["global"];
-    if (Object.keys(overlay).length > 0) window.L.control.layers({}, overlay).addTo(map);
+    // The group names come from the user's file and Leaflet's layer control writes each name
+    // with innerHTML, so the names are escaped before they reach it.
+    const labelledOverlay = {};
+    Object.keys(overlay).forEach((key) => labelledOverlay[safe(String(key))] = overlay[key]);
+    if (Object.keys(labelledOverlay).length > 0) window.L.control.layers({}, labelledOverlay).addTo(map);
 }

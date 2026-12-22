@@ -1,6 +1,8 @@
 package common
 
 import (
+	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -163,6 +165,29 @@ func TestConfigMarshalJSONWhileKeysAreAdded(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// Casting passed the session token in the URL, which the server no longer reads, so the
+// feature is off by default.
+func TestConfigChromecastIsOffByDefault(t *testing.T) {
+	c := NewConfiguration()
+	if c.Get("features.protection.enable_chromecast").Bool() {
+		t.Fatal("enable_chromecast defaults to true")
+	}
+}
+
+// Regression test: an installation that saved enable_chromecast=true before the default
+// changed still showed casting in the public configuration.
+func TestConfigExportHidesChromecastEvenWhenSavedOn(t *testing.T) {
+	c := NewConfiguration()
+	c.Get("features.protection.enable_chromecast").setValue(true)
+	b, err := json.Marshal(c.Export())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"enable_chromecast":false`) {
+		t.Fatalf("public config = %s, want enable_chromecast false", b)
+	}
 }
 
 func TestConfigGetFallsBackToDefaultWhenValueIsNil(t *testing.T) {

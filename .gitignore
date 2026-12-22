@@ -26,6 +26,8 @@ www
 
 # frontend
 public/**/*.test.js
+# our regression tests of the viewers are versioned
+!public/assets/**/*.test.js
 public/**/__snapshots__
 public/jest.setup.js
 public/package.json

@@ -190,6 +190,9 @@ func CanManageShare(fn HandlerFunc) HandlerFunc {
 	})
 }
 
+// _extractAuthorization returns the encrypted session token of the request, read from the
+// session cookies (joined when split) or else from an "Authorization: Bearer" header, or ""
+// when the request carries none.
 func _extractAuthorization(req *http.Request) (token string) {
 	// strategy 1: split cookie
 	index := 0
@@ -208,12 +211,9 @@ func _extractAuthorization(req *http.Request) (token string) {
 			token = strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 		}
 	}
-	// strategy 3: Authorization query param
-	if token == "" {
-		if auth := req.URL.Query().Get("authorization"); auth != "" {
-			token = auth
-		}
-	}
+	// A token in the URL ("?authorization=") is not accepted: a link carrying it would open
+	// the token owner's files, and any page among them, for whoever follows it, and URLs end
+	// up in logs, history and Referer headers.
 	return token
 }
 

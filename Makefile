@@ -14,4 +14,8 @@ build:
 # go vet (non-constant format strings), which go test would otherwise run as a build step.
 test:
 	CGO_ENABLED=1 go test -vet=off -race -count=1 ./server/common/ ./server/middleware/ ./server/ctrl/
-	CGO_ENABLED=1 go test -vet=off -count=1 ./server/plugin/ ./server/plugin/plg_image_c/
+	CGO_ENABLED=1 go test -vet=off -count=1 ./server/plugin/ ./server/plugin/plg_image_c/ ./server/plugin/plg_editor_wopi/ ./server/plugin/plg_backend_sftp/
+
+# Frontend regression tests (vitest + jsdom from public/package.json, after npm install).
+test-frontend:
+	cd public && npx vitest run

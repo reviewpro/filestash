@@ -36,17 +36,9 @@ class ChromecastManager {
     //     return target.toString();
     // }
 
-    createRequest(mediaInfo, authorization) {
-        if (!authorization) Promise.reject(new Error("Invalid account"));
-
-        // TODO: it would be much much nicer to set the authorization in an HTTP header
-        // but this would require to create a custom web receiver app, setup accounts on
-        // google, etc,... Until that happens, we're setting the authorization within the
-        // url. Once we have that app, the authorisation will come from a customData field
-        // of a chrome.cast.media.LoadRequest
-        const target = new URL(mediaInfo.contentId);
-        target.searchParams.append("authorization", window.Session.authorization);
-        mediaInfo.contentId = target.toString();
+    createRequest(mediaInfo) {
+        // The session token is not put in the media URL: the server does not accept
+        // tokens from the URL, and a URL leaks through logs and the Cast receiver.
         return new window.chrome.cast.media.LoadRequest(mediaInfo);
     }
 
