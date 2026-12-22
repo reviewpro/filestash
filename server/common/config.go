@@ -509,9 +509,8 @@ func (this *Configuration) lookup(key string) *FormElement {
 //
 // A key that does not exist yet is created as a hidden element, so Schema and Default can
 // declare it. An empty key returns a handle with no element. The handle belongs to the caller
-// alone: the earlier version kept the selected element in a field shared by every request,
-// so a concurrent Get of another key could change what this caller read, which let an
-// anonymous request see an empty "auth.admin" and pass AdminOnly.
+// alone and holds no state shared with other requests, so a concurrent Get of another key
+// cannot change what this caller reads: AdminOnly relies on that to read "auth.admin".
 func (this *Configuration) Get(key string) *ConfigElement {
 	this.mu.Lock()
 	this.lookup(key)

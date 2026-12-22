@@ -1,0 +1,41 @@
+# Runs the regression tests of the portal on every pull request and push to master, so a
+# failing test blocks the pull request instead of only failing the image build after merge.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    container: golang:1.24-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the image libraries used by docker/Dockerfile
+        run: |
+          apt-get update > /dev/null
+          apt-get install -y libjpeg-dev libtiff-dev libpng-dev libwebp-dev libraw-dev libheif-dev libgif-dev libvips-dev > /dev/null
+      - name: Generate
+        run: go generate ./server/...
+      - name: Test
+        run: make test
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install
+        run: npm install --no-audit --no-fund
+      - name: Test
+        run: npx vitest run --passWithNoTests
