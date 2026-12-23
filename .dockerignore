@@ -1,0 +1,10 @@
+# Build context of docker/Dockerfile (built from the root of the repository).
+# .git stays out: the commit comes from the BUILD_REF build argument, and in Jenkins .git/config
+# holds the GitHub credentials written by the pipeline.
+.git
+.github
+.assets
+dist
+**/node_modules
+**/*.log
+.DS_Store

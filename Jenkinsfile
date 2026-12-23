@@ -1,82 +1,143 @@
-pipeline {
-    agent any
-    options {
-        buildDiscarder(logRotator(numToKeepStr: "10", artifactNumToKeepStr: "1"))
-    }
-    stages {
-        stage("Setup") {
-            steps {
-                git(
-                    url: "git@github.com:mickael-kerjean/filestash",
-                    branch: "master"
-                )
-                dir("test") {
-                    git(
-                        url: "git@github.com:mickael-kerjean/filestash-test.git",
-                        credentialsId: "github-com-filestash-test",
-                        branch: "main"
-                    )
-                }
-            }
-        }
-        stage("Build") {
-            steps {
-                script {
-                    docker.image("golang:1.24-bookworm").inside("--user=root") {
-                        sh "apt update -y && apt install -y libbrotli-dev brotli"
-                        sh "sed -i 's|plg_image_c|plg_image_golang|' server/plugin/index.go"
-                        sh "make init"
-                        sh "make build"
-                    }
-                }
-            }
-        }
-        stage("Test") {
-            steps {
-                script {
-                    // smoke test
-                    docker.image("golang:1.24-bookworm").inside("--user=root") {
-                        sh 'timeout 5 ./dist/filestash > access.log || code=$?; if [ $code -ne 124 ]; then exit $code; fi'
-                        sh "cat access.log"
-                        sh "cat access.log | grep -q \"\\[http\\] starting\""
-                        sh "cat access.log | grep -q \"listening\""
-                        sh "cat access.log | grep -vz \"ERR\""
-                    }
-                    // test frontend
-                    docker.image("node:20").inside("--user=root") {
-                        sh "cd public && npm install"
-                        sh "cd public && npm run lint"
-                        sh "cd public && npm run check"
-                        // sh "cd public && npm run test"
-                    }
-                    // test backend
-                    docker.image("golang:1.24-bookworm").inside("--user=root") {
-                        sh "cp ./test/assets/* /tmp/"
-                        sh "go generate ./test/unit_go/..."
-                        sh "go get ./..."
-                        sh "go test -count=1 \$(go list ./server/... | grep -v \"server/plugin\" | grep -v \"server/generator\")"
-                    }
-                    // test e2e
-                    docker.image("machines/puppeteer:latest").inside("--user=root") {
-                        sh "cd ./test/e2e && npm install"
-                        sh "chmod +x ./dist/filestash"
-                        sh "./dist/filestash > /dev/null &"
-                        sh "cd ./test/e2e && node servers/webdav.js > /dev/null &"
-                        // sh "cd ./test/e2e && npm test"
-                    }
-                }
-            }
-        }
+@Library('build-utils@master')
+import com.reviewpro.*
 
-        stage("Release") {
-            steps {
-                sh "docker buildx build --no-cache --platform linux/amd64,linux/arm64 -t machines/filestash:latest --push ./docker/"
+// Builds the file portal image (docker/Dockerfile, which also runs the regression tests) and,
+// on master only, publishes it to ECR as external/filestash (eu-central-1; ECR replication copies
+// external/ to the other regions) and creates the git tag. Other branches and pull requests
+// only build and test, they publish nothing.
+//   - push to master: release candidate X.Y.0-N
+//   - master with the CLOSE parameter: release X.Y.0
+// The ECR repository has mutable tags, so the pipeline refuses to publish a tag that already exists.
+
+def dockerPipelineUtils = new dockerUtils()
+def gitPipelineUtils = new gitUtils()
+def jenkinsPipelineUtils = new jenkinsUtils()
+def notifierPipelineUtils = new notifierUtils()
+def tagPipelineUtils = new tagUtils()
+def properties = new jobProperties()
+
+def serviceName = 'filestash'
+def ecrPrefix = 'external'
+def ecrRepository = "${ecrPrefix}/${serviceName}"
+def emailToNotify = 'reviewpro.infrateam@shijigroup.com'
+def repositoryUrl = scm.userRemoteConfigs[0].url
+
+def changed = false
+def close = false
+def publish = false
+def nextTag = ''
+def dockerName = ''
+
+// Linux amd64 build agent with its own Docker daemon (same pod template as the Node.js services).
+def podYaml = renderPodTemplate('node22.yaml.template', [testContainers: false, kubedockNodeSelector: ''], agentOverrides().build4CPU16G)
+
+pipeline {
+  agent {
+    kubernetes {
+      defaultContainer 'node22'
+      yaml podYaml
+      showRawYaml false
+    }
+  }
+
+  options {
+    disableConcurrentBuilds()
+    skipStagesAfterUnstable()
+    office365ConnectorWebhooks([[
+      startNotification: false,
+      notifySuccess: false,
+      notifyAborted: false,
+      notifyNotBuilt: false,
+      notifyUnstable: true,
+      notifyFailure: true,
+      notifyBackToNormal: true,
+      notifyRepeatedFailure: false,
+      timeout: 30000
+    ]])
+  }
+
+  stages {
+    stage('Properties') {
+      steps {
+        script {
+          close = properties.addJavaParams()
+        }
+      }
+    }
+
+    stage('Config') {
+      environment {
+        GITHUB_CREDS = credentials('github-token-pass')
+      }
+      steps {
+        script {
+          gitPipelineUtils.gitConfig(repositoryUrl)
+          changed = params.FORCE ? true : jenkinsPipelineUtils.checkChanges(currentBuild)
+          publish = env.BRANCH_NAME == 'master' && (changed || close)
+          if (publish) {
+            nextTag = tagPipelineUtils.getNextTag(close)
+            if (dockerPipelineUtils.ecrHasTag(ecrRepository, nextTag)) {
+              error "The tag ${nextTag} already exists in ECR ${ecrRepository}. Refusing to overwrite it (the repository has mutable tags)."
             }
+          }
+          dockerName = "${serviceName}:${publish ? nextTag : "ci-${env.BUILD_NUMBER}"}"
+          echo "changed: ${changed}, close: ${close}, publish: ${publish}, image: ${dockerName}"
         }
+      }
     }
-    post {
-        always {
-            cleanWs()
+
+    stage('Build') {
+      when {
+        anyOf {
+          expression { changed }
+          expression { close }
         }
+      }
+      steps {
+        script {
+          withEnv(['DOCKER_HOST=unix:///var/run/docker.sock']) {
+            def buildRef = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+            def releaseVersion = publish ? nextTag : ''
+            dockerPipelineUtils.buildCustomCmd(
+              "docker build --rm --pull --platform linux/amd64 -f docker/Dockerfile " +
+              "--build-arg BUILD_REF=${buildRef} --build-arg RELEASE_VERSION=${releaseVersion} " +
+              "-t ${dockerName} ."
+            )
+          }
+        }
+      }
     }
+
+    stage('Publish') {
+      when {
+        expression { publish }
+      }
+      steps {
+        script {
+          withEnv(['DOCKER_HOST=unix:///var/run/docker.sock']) {
+            dockerPipelineUtils.push(dockerName, ecrPrefix)
+          }
+          if (!dockerPipelineUtils.ecrHasTag(ecrRepository, nextTag)) {
+            error "The push of ${ecrRepository}:${nextTag} did not land in ECR."
+          }
+          gitPipelineUtils.publishTag(nextTag, close, false)
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      script {
+        if (currentBuild.previousBuild != null && currentBuild.previousBuild.result != 'SUCCESS') {
+          notifierPipelineUtils.notifySuccess(currentBuild, emailToNotify)
+        }
+      }
+    }
+    failure {
+      script {
+        notifierPipelineUtils.notifyError(currentBuild, emailToNotify)
+      }
+    }
+  }
 }
