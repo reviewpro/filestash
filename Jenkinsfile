@@ -28,6 +28,26 @@ def publish = false
 def nextTag = ''
 def dockerName = ''
 
+// True if the tag exists in the ECR repository, false if ECR answers ImageNotFoundException, and the
+// build fails on any other error. dockerUtils.ecrHasTag cannot be used for this: Jenkins runs sh with
+// -e, so its "...; echo \$?" never reaches the echo when the tag is missing (aws exits 254) and the
+// step fails (first master build, 2026-12-23).
+def ecrTagExists(String repository, String tag) {
+  def marker = '__AWS_STATUS__='
+  def raw = withAWS(region: 'eu-central-1') {
+    sh(
+      script: "set +e; aws ecr describe-images --region eu-central-1 --repository-name ${repository} --image-ids imageTag=${tag} --query 'imageDetails[0].imageDigest' --output text 2>&1; echo \"${marker}\$?\"",
+      returnStdout: true
+    )
+  }
+  def idx = raw.lastIndexOf(marker)
+  def status = idx >= 0 ? (raw.substring(idx + marker.length()).trim() as Integer) : 1
+  def output = (idx >= 0 ? raw.substring(0, idx) : raw).trim()
+  if (status == 0) return true
+  if (output.contains('ImageNotFoundException')) return false
+  error "Cannot check ${repository}:${tag} in ECR: ${output}"
+}
+
 // Linux amd64 build agent with its own Docker daemon (same pod template as the Node.js services).
 def podYaml = renderPodTemplate('node22.yaml.template', [testContainers: false, kubedockNodeSelector: ''], agentOverrides().build4CPU16G)
 
@@ -76,7 +96,7 @@ pipeline {
           publish = env.BRANCH_NAME == 'master' && (changed || close)
           if (publish) {
             nextTag = tagPipelineUtils.getNextTag(close)
-            if (dockerPipelineUtils.ecrHasTag(ecrRepository, nextTag)) {
+            if (ecrTagExists(ecrRepository, nextTag)) {
               error "The tag ${nextTag} already exists in ECR ${ecrRepository}. Refusing to overwrite it (the repository has mutable tags)."
             }
           }
@@ -117,7 +137,7 @@ pipeline {
           withEnv(['DOCKER_HOST=unix:///var/run/docker.sock']) {
             dockerPipelineUtils.push(dockerName, ecrPrefix)
           }
-          if (!dockerPipelineUtils.ecrHasTag(ecrRepository, nextTag)) {
+          if (!ecrTagExists(ecrRepository, nextTag)) {
             error "The push of ${ecrRepository}:${nextTag} did not land in ECR."
           }
           gitPipelineUtils.publishTag(nextTag, close, false)
