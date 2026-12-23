@@ -1,5 +1,47 @@
 ![screenshot](https://raw.githubusercontent.com/mickael-kerjean/filestash_images/master/.assets/photo.jpg)
 
+# ReviewPro: build and release of the file portal image
+
+This repository is the ReviewPro fork of Filestash. It runs as the file portal `sftpfolders` (HelmRelease in [k8s-deployment](https://github.com/reviewpro/k8s-deployment), `app/base/sftpfolders.yaml`, chart `charts/filestash`) with the image `external/filestash` from our ECR. The rest of this README is the upstream one.
+
+## How the image is built
+
+Jenkins builds and publishes the image: job [`internal/filestash`](https://build.reviewpro.com/job/internal/job/filestash/), defined in [dsl-seed](https://github.com/reviewpro/dsl-seed) (`internal/filestash.groovy`), pipeline in [`Jenkinsfile`](Jenkinsfile). Do not build or push the image by hand: images built on macOS do not deploy in Kubernetes, and a manual build leaves no record of what was built from which commit (PLTF-3991).
+
+| Event | What Jenkins does |
+| --- | --- |
+| Pull request (`PR-N`) or `hotfix-*` branch | Builds the image, which runs the tests. Publishes nothing, creates no tag. |
+| Push to `master` | Builds, publishes the release candidate `X.Y.0-N` to ECR and creates the git tag `X.Y.0-N`. |
+| `master` run by hand with `CLOSE` | Builds, publishes the release `X.Y.0` and creates the git tag `X.Y.0`. The next push to `master` starts `X.(Y+1).0-1`. |
+| `FORCE` | Runs the stages even when there are no changes since the last successful build. |
+
+- The tag comes from build-utils `tagUtils.getNextTag`, which reads the git tags reachable from `master`. The tag `1.2.0` on `c288dc50` (the last image built by hand) is the starting point; tags like `1.1.1` are read as hotfix tags and ignored.
+- The image goes to `864066779100.dkr.ecr.eu-central-1.amazonaws.com/external/filestash`. ECR replication copies it, with the same digest, to eu-west-2, eu-west-3, us-east-1, us-east-2 and us-west-2 within a minute.
+- The ECR repository has mutable tags. The pipeline checks ECR before publishing and fails if the tag already exists, so an existing image is never overwritten.
+- `docker/Dockerfile` builds the checked-out commit from the root of the repository and runs `make test` (the build fails if a test fails). `.dockerignore` keeps `.git` out of the build context; the commit comes from the `BUILD_REF` build argument and is required (the portal uses it in its asset paths).
+- `.github/workflows/test.yml` runs the same tests on every pull request.
+
+To reproduce a build for testing only (Linux amd64, never push the result):
+
+```
+docker build --platform linux/amd64 -f docker/Dockerfile \
+  --build-arg BUILD_REF=$(git rev-parse HEAD) --build-arg RELEASE_VERSION=local \
+  -t filestash:local .
+```
+
+## How to deploy a new image
+
+Nothing is deployed automatically: `sftpfolders` has no Flux image automation, the tag is set in k8s-deployment.
+
+1. Merge the change to `master` (pull request, review). Jenkins publishes `X.Y.0-N`.
+2. Deploy it to one development environment (dev0, dev1 or qa1) with a k8s-deployment pull request: image tag patch for that environment (`app/ENV/config/sftpfolders-image.yaml`) or, for every environment, `app/base/sftpfolders.yaml`. Check the HelmRelease, the pod (running digest = the published digest), the log and that the portal page loads.
+3. When it is accepted, run the `master` job with `CLOSE` to publish `X.Y.0`.
+4. Promote `X.Y.0` one environment at a time (qa1, uat, prod-eu, prod), one k8s-deployment pull request each, following the change control of k8s-deployment. uat, prod-eu and prod use stable tags only (`X.Y.0`), never `X.Y.0-N`.
+
+## Changing the Jenkins job
+
+`dslseed` runs with `ignoreExisting=true`: it creates missing jobs but does not update existing ones. After changing `internal/filestash.groovy` in dsl-seed, delete the job `internal/filestash` in Jenkins and run `dslseed` again.
+
 # What is this?
 
 <p>
